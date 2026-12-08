@@ -9,7 +9,7 @@ unchanged, become the output, or become both output and microphone.
 
 Pairing failures include their reason and a retry action. Device details
 provide rename, trust, block, supported wake controls, and confirmed forgetting.
-It works independently. [Advanced Audio Control](https://github.com/ssupt/omarchy-audio-control)
+It works independently. [Advanced Audio Control](https://github.com/luoshuu/omarchy-audio-control)
 adds application routing and shared audio integration.
 
 ## What it adds to Omarchy
@@ -67,7 +67,7 @@ keys to move among controls and Enter to edit or toggle them.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/ssupt/omarchy-bluetooth-audio.git --enable
+omarchy plugin add https://github.com/luoshuu/omarchy-bluetooth-audio.git --enable
 ```
 
 Enabling the plugin replaces the built-in `omarchy.bluetooth` widget in its
@@ -130,4 +130,4 @@ The audio companion's `default.compat` request validates the live node ID and
 name. Wait for its result before completing a default switch, and coordinate
 releases when changing the shared preference or command contract.
 
-More plugins by `ssupt`: [omarchy-plugins](https://github.com/ssupt/omarchy-plugins).
+More plugins by `luoshuu`: [omarchy-plugins](https://github.com/luoshuu/omarchy-plugins).
