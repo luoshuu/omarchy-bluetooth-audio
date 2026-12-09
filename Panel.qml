@@ -73,7 +73,7 @@ Panel {
   // Powered: no. Track the block so "off" still shows and can be switched on.
   readonly property bool radioBlocked: rfkillMonitor.softwareBlocked
   readonly property var bluetoothService: bar && bar.shell && typeof bar.shell.serviceFor === "function"
-    ? bar.shell.serviceFor("ssupt.bluetooth-audio") : null
+    ? (bar.shell.serviceFor("ssupt.bluetooth-audio") || null) : null
   property string fallbackManualProfileError: ""
   property int fallbackManualProfileSequence: 0
   property string fallbackAudioForgetError: ""
@@ -89,6 +89,7 @@ Panel {
   }
   Connections {
     target: root.bluetoothService
+    enabled: target !== null
     function onManualProfileOperationChanged() {
       if (root.bluetoothService)
         root.adoptManualProfileOperation(root.bluetoothService.manualProfileOperation)
@@ -287,6 +288,9 @@ Panel {
   readonly property bool powerHeaderHasCursor: cursorActive && focusSection === "header" && headerIndex === 1
   readonly property string toggleHint: root.adapter && root.adapter.enabled ? "Turn Bluetooth off" : "Turn Bluetooth on"
 
+  readonly property color panelForeground: bar ? bar.foreground : Commons.Color.popups.text
+  readonly property color panelUrgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property string panelFontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color hoverFill: bar
     ? Style.hoverFillFor(bar.foreground, Commons.Color.accent)
     : "transparent"
@@ -2108,6 +2112,7 @@ Panel {
   // panel is open, discoveryRetry re-incurs it as it restarts the scan.
   Connections {
     target: root.adapter
+    enabled: target !== null
     function onDiscoveringChanged() {
       if (!root.adapter.discovering) root.owesDiscoveryStop = false
     }
@@ -2170,6 +2175,7 @@ Panel {
 
   Connections {
     target: root.bluetoothService
+    enabled: target !== null
     function onDeviceActionFinished(operation, result, failure) {
       root.finishServiceDeviceAction(operation, result, failure)
     }
@@ -2653,8 +2659,8 @@ Panel {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             text: root.icon
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
+            color: root.panelForeground
+            font.family: root.panelFontFamily
             font.pixelSize: Style.font.display
             opacity: root.adapter && root.adapter.enabled ? 1.0 : 0.5
           }
@@ -2670,8 +2676,8 @@ Panel {
               visible: root.audioControlInstalled
               iconText: "󰒓"
               tooltipText: "Advanced audio · Bluetooth"
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+              foreground: root.panelForeground
+              fontFamily: root.panelFontFamily
               iconSize: Style.font.subtitle * 1.5
               horizontalPadding: Style.space(5)
               verticalPadding: Style.space(2)
@@ -2690,7 +2696,7 @@ Panel {
                 && !root.audioProfileChangeBusy
               opacity: enabled ? 1 : 0.55
               hasCursor: root.powerHeaderHasCursor
-              foreground: root.bar.foreground
+              foreground: root.panelForeground
               anchors.verticalCenter: parent.verticalCenter
               onHovered: function(on) { if (on) root.setHeaderCursor(1) }
               onToggled: root.toggleBluetooth()
@@ -2698,7 +2704,7 @@ Panel {
               PanelToolTip {
                 visible: powerSwitch.containsMouse
                 text: root.toggleHint
-                fontFamily: root.bar.fontFamily
+                fontFamily: root.panelFontFamily
               }
             }
           }
@@ -2715,8 +2721,8 @@ Panel {
             Text {
               textFormat: Text.PlainText
               text: "Bluetooth"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
+              color: root.panelForeground
+              font.family: root.panelFontFamily
               font.pixelSize: Style.font.title
               font.bold: true
               elide: Text.ElideRight
@@ -2727,8 +2733,8 @@ Panel {
               textFormat: Text.PlainText
               id: heroStatus
               text: root.heroStatusText.toUpperCase()
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
+              color: Qt.darker(root.panelForeground, 1.4)
+              font.family: root.panelFontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
               font.letterSpacing: 1.2
@@ -2741,7 +2747,7 @@ Panel {
         // Scrollable device list — capped so a noisy neighborhood doesn't
         // grow the popup past the screen.
         PanelSeparator {
-          foreground: root.bar.foreground
+          foreground: root.panelForeground
         }
 
         Column {
@@ -2752,8 +2758,8 @@ Panel {
 
           PanelSectionHeader {
             text: "CONNECTED"
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.panelForeground
+            fontFamily: root.panelFontFamily
           }
 
           Repeater {
@@ -2774,7 +2780,7 @@ Panel {
 
         PanelSeparator {
           visible: root.connectedDevices.length > 0 && root.scrollRows.length > 0
-          foreground: root.bar.foreground
+          foreground: root.panelForeground
         }
 
         // ListView, not a Flickable: it owns the scroll position, so it keeps
@@ -2820,15 +2826,15 @@ Panel {
               PanelSeparator {
                 visible: index > 0 && sectionTitle !== ""
                 height: visible ? implicitHeight : 0
-                foreground: root.bar.foreground
+                foreground: root.panelForeground
               }
 
               PanelSectionHeader {
                 visible: sectionTitle !== ""
                 height: visible ? implicitHeight : 0
                 text: sectionTitle
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
+                foreground: root.panelForeground
+                fontFamily: root.panelFontFamily
               }
 
               BluetoothDeviceRow {
@@ -2849,8 +2855,8 @@ Panel {
           text: !root.adapter ? (root.radioBlocked ? "Turn Bluetooth on to scan" : "No Bluetooth adapter")
               : !root.adapter.enabled ? "Turn Bluetooth on to scan"
               : "Scanning for devices…"
-          color: Qt.darker(root.bar.foreground, 1.5)
-          font.family: root.bar.fontFamily
+          color: Qt.darker(root.panelForeground, 1.5)
+          font.family: root.panelFontFamily
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
           width: parent.width
@@ -2860,8 +2866,8 @@ Panel {
           textFormat: Text.PlainText
           visible: root.audioProfileError !== ""
           text: root.audioProfileError
-          color: root.bar.urgent
-          font.family: root.bar.fontFamily
+          color: root.panelUrgent
+          font.family: root.panelFontFamily
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
           width: parent.width
@@ -2871,8 +2877,8 @@ Panel {
           textFormat: Text.PlainText
           visible: root.audioForgetError !== ""
           text: root.audioForgetError
-          color: root.bar.urgent
-          font.family: root.bar.fontFamily
+          color: root.panelUrgent
+          font.family: root.panelFontFamily
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
           width: parent.width

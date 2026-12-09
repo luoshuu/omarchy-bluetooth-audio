@@ -40,16 +40,17 @@ Item {
     model: root.devices
     delegate: Connections {
       required property var modelData
-      target: modelData
+      target: modelData || null
+      enabled: target !== null
       function onConnectedChanged() { policy.observeDevices(root.devices) }
     }
   }
 
   BluetoothAudioPolicyEngine {
     id: policy
-    controller: root.controller
-    preferencesReady: Boolean(root.controller && root.controller.audioPreferencesReady)
-    automaticRetries: Boolean(root.controller)
+    controller: root ? root.controller : null
+    preferencesReady: Boolean(root && root.controller && root.controller.audioPreferencesReady)
+    automaticRetries: Boolean(root && root.controller)
     onRefreshRequested: if (controller) controller.refreshAudioProfiles()
     onProfileSwitchRequested: function(key, address, profile, operationId) {
       var service = controller ? controller.bluetoothService : null

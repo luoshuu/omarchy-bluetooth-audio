@@ -55,14 +55,18 @@ Item {
     })
   }
 
-  Component.onDestruction: destroying = true
+  Component.onDestruction: {
+    destroying = true
+    pollTimer.stop()
+  }
 
   Timer {
-    interval: bridge.disabled ? 30000 : 5000
-    running: !bridge.destroying
+    id: pollTimer
+    interval: bridge && bridge.disabled ? 30000 : 5000
+    running: true
     repeat: true
     triggeredOnStart: true
-    onTriggered: bridge.refresh()
+    onTriggered: if (bridge) bridge.refresh()
   }
 
   ManualAudioSelection {
@@ -114,7 +118,6 @@ Item {
 
       property Timer timeoutTimer: Timer {
         interval: 40000
-        running: process.running
         onTriggered: {
           process.exitCode = -1
           process.exited = true
@@ -123,7 +126,11 @@ Item {
         }
       }
 
-      onStarted: started = true
+      onStarted: {
+        started = true
+        timeoutTimer.restart()
+      }
+      Component.onDestruction: timeoutTimer.stop()
 
       stdout: StdioCollector {
         id: output

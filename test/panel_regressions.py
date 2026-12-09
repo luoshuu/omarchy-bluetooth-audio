@@ -481,6 +481,7 @@ ShellRoot {
       function prepare() {}
     }
     Timer { id: audioProfileRefreshTimer; interval: 100 }
+    Component.onDestruction: Runtime.BluetoothAudioPolicyRuntime.unregisterPanel(root)
     __PROP_TIMER__
     __METHODS__
   }
@@ -763,7 +764,9 @@ def run_quickshell(work, qml_text, expected, env_extra=None):
                             env=env, capture_output=True, text=True, timeout=15)
     output = result.stdout + result.stderr
     assert result.returncode == 0 and expected in output, output
-    assert not any(err in output for err in ("Cannot call method", "TypeError:", "ReferenceError:")), output
+    assert not any(err in output for err in (
+        "Cannot call method", "TypeError:", "ReferenceError:", "Unable to assign [undefined]",
+    )), output
     print(next(line.strip() for line in output.splitlines() if expected in line))
 
 
@@ -1222,3 +1225,117 @@ with tempfile.TemporaryDirectory(prefix="bt-reg-audit-") as tmp7:
         "set-alias bluez_output.00_11_22_33_44_55.1 ",
     ]), alias_lines
     print("PASS: alias reconciliation preserves companion aliases and skips oversized names")
+
+# 8. Real Panel.qml startup and teardown with null bar -> scoped PluginBarApi / PluginShellApi
+#    must emit no QML TypeErrors or "Unable to assign [undefined]" warnings (Issue #9).
+with tempfile.TemporaryDirectory(prefix="bt-reg-startup-") as tmp8:
+    work8 = Path(tmp8)
+    shell8 = Path(os.environ.get("AUDIO_TEST_OMARCHY_SHELL", "/usr/share/omarchy/shell"))
+    for name in ("Commons", "services"):
+        (work8 / name).symlink_to(shell8 / name, target_is_directory=True)
+    ui8 = work8 / "Ui"
+    ui8.mkdir()
+    for entry in (shell8 / "Ui").iterdir():
+        if entry.name == "KeyboardPanel.qml":
+            continue
+        (ui8 / entry.name).symlink_to(entry)
+    (ui8 / "KeyboardPanel.qml").write_text(
+        "import QtQuick\n"
+        "Item {\n"
+        "  property var anchorItem: null\n"
+        "  property var owner: null\n"
+        "  property var bar: null\n"
+        "  property bool open: false\n"
+        "  property var focusTarget: null\n"
+        "  property real contentWidth: 380\n"
+        "  property real contentHeight: 300\n"
+        "  function fittedContentWidth(v) { return v }\n"
+        "  function fittedContentHeight(v) { return v }\n"
+        "}\n"
+    )
+    startup_qml = f'''import QtQuick
+import QtQuick.Window
+import Quickshell
+import qs.Ui
+import qs.services
+
+ShellRoot {{
+  id: harness
+  property var widget: null
+  PluginShellApi {{
+    id: shellApi
+    pluginId: "ssupt.bluetooth-audio"
+    _serviceLookup: function(id) {{ return undefined }}
+  }}
+  PluginBarApi {{
+    id: barApi
+    pluginId: "ssupt.bluetooth-audio"
+    moduleName: "omarchy.bluetooth"
+    shell: shellApi
+    foreground: "#ffffff"
+    barForeground: "#ffffff"
+    background: "#000000"
+    urgent: "#ff0000"
+    fontFamily: "sans-serif"
+  }}
+  Window {{
+    id: win
+    width: 400; height: 400; visible: true
+    Item {{ id: host; anchors.fill: parent }}
+  }}
+  Component.onCompleted: {{
+    var comp = Qt.createComponent("{ROOT.as_uri()}/Panel.qml")
+    if (comp.status !== Component.Ready) {{
+      console.error(comp.errorString()); Qt.exit(1); return
+    }}
+    widget = comp.createObject(host, {{ moduleName: "omarchy.bluetooth" }})
+    if (!widget) {{
+      console.error(comp.errorString()); Qt.exit(1); return
+    }}
+    attachTimer.start()
+  }}
+  Timer {{
+    id: attachTimer
+    interval: 150
+    onTriggered: {{
+      widget.bar = barApi
+      if (widget.bluetoothService !== null) {{
+        console.error("Expected null bluetoothService when serviceFor returns undefined")
+        Qt.exit(1)
+        return
+      }}
+      quitTimer.start()
+    }}
+  }}
+  Timer {{
+    id: quitTimer
+    interval: 250
+    onTriggered: {{
+      console.info("PASS: real Panel.qml starts cleanly with null bar and scoped PluginBarApi")
+      Qt.quit()
+    }}
+  }}
+  Timer {{ interval: 5000; running: true; onTriggered: Qt.exit(1) }}
+}}
+'''
+    probe8 = work8 / "Probe.qml"
+    probe8.write_text(startup_qml)
+    env8 = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
+                XDG_RUNTIME_DIR=str(work8), XDG_CONFIG_HOME=str(work8 / "config"),
+                XDG_STATE_HOME=str(work8 / "state"), XDG_CACHE_HOME=str(work8 / "cache"),
+                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work8 / "absent-bus"))
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "QT_QPA_PLATFORMTHEME"):
+        env8.pop(key, None)
+    res8 = subprocess.run(["quickshell", "-p", str(probe8), "--no-color"],
+                          env=env8, capture_output=True, text=True, timeout=15)
+    out8 = res8.stdout + res8.stderr
+    assert res8.returncode == 0 and "PASS: real Panel.qml starts cleanly" in out8, out8
+    plugin_warnings = [
+        line for line in out8.splitlines()
+        if "WARN scene:" in line and (str(ROOT) in line or ".qml[" in line)
+    ]
+    assert not plugin_warnings, plugin_warnings
+    assert not any(err in out8 for err in (
+        "Cannot call method", "TypeError:", "ReferenceError:", "Unable to assign [undefined]",
+    )), out8
+    print("PASS: real Panel.qml starts cleanly with null bar and scoped PluginBarApi")

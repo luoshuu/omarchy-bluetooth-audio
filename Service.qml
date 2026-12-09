@@ -72,7 +72,8 @@ Item {
     String(Qt.resolvedUrl("bin/omarchy-bluetooth-service")).replace(/^file:\/\//, ""))
 
   Connections {
-    target: root.audioControlService
+    target: root.audioControlService || null
+    enabled: target !== null
     function onReadyChanged() { root.flushAudioForgets() }
     function onCapabilitiesChanged() { root.flushAudioForgets() }
     function onDisabledChanged() {
@@ -562,7 +563,8 @@ Item {
     model: root.devices
     delegate: Connections {
       required property var modelData
-      target: modelData
+      target: modelData || null
+      enabled: target !== null
       function onConnectedChanged() { root.reconcileDeviceActionResults() }
       function onPairedChanged() { root.reconcileDeviceActionResults() }
       function onBondedChanged() { root.reconcileDeviceActionResults() }
