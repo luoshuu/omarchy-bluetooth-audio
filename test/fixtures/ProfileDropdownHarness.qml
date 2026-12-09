@@ -94,6 +94,12 @@ ShellRoot {
     input.tryVerify(() => list.count === 0)
     input.keyClick(Qt.Key_Return)
     expect(menu.visible && root.writes.length === 1, "An empty search should leave the profile unchanged")
+    list.forceActiveFocus()
+    input.keyClick(Qt.Key_Home)
+    input.keyClick(Qt.Key_Down)
+    input.keyClick(Qt.Key_Return)
+    expect(menu.visible && root.writes.length === 1 && list.currentIndex === -1,
+      "Empty-list keyboard navigation must not commit an undefined option")
     input.keyClick(Qt.Key_Escape)
     expect(!menu.visible && !row.controller.audioProfileMenuOpen, "Escape should return the panel keys")
 

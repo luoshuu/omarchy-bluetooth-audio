@@ -72,10 +72,10 @@ cancel_active_control() {
     local disconnect_output= disconnect_status=0
     if [[ -n $device_path ]]; then
       if [[ $action == pair ]]; then
-        timeout --kill-after=1s 2s busctl call org.bluez "$device_path" \
+        timeout --kill-after=1s 2s busctl -- call org.bluez "$device_path" \
           org.bluez.Device1 CancelPairing >/dev/null 2>&1 9>&- || true
       fi
-      disconnect_output=$(timeout --kill-after=1s 2s busctl call org.bluez "$device_path" \
+      disconnect_output=$(timeout --kill-after=1s 2s busctl -- call org.bluez "$device_path" \
         org.bluez.Device1 Disconnect 2>&1 9>&-) || disconnect_status=$?
     else
       if [[ $action == pair ]]; then
@@ -99,24 +99,34 @@ trap cleanup EXIT
 trap cancel_active_control INT TERM HUP
 
 mutation_lock_dir() {
-  local candidate
+  local candidate fallback
   for candidate in "${XDG_RUNTIME_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:+${HOME}/.cache}"; do
-    if [[ -n $candidate && -d $candidate && -w $candidate ]]; then
+    if [[ -n $candidate && -d $candidate && -w $candidate && -x $candidate ]]; then
       printf '%s\n' "$candidate"
       return 0
     fi
   done
-  printf '%s\n' /tmp
+  fallback="/tmp/omarchy-bluetooth-${EUID}"
+  mkdir -p -m 700 -- "$fallback" 2>/dev/null || true
+  if [[ -L $fallback || ! -d $fallback || ! -O $fallback || ! -w $fallback || ! -x $fallback ]] \
+      || ! chmod 700 -- "$fallback" 2>/dev/null \
+      || [[ $(stat -Lc %a -- "$fallback" 2>/dev/null) != 700 ]]; then
+    return 1
+  fi
+  printf '%s\n' "$fallback"
 }
 
 acquire_mutation_lock() {
   local runtime_dir bluetooth_lock lock_deadline old_umask
-  runtime_dir=$(mutation_lock_dir)
-  bluetooth_lock="${runtime_dir}/omarchy-bluetooth-mutation-${UID}.lock"
+  runtime_dir=$(mutation_lock_dir) || {
+    echo "Could not open the Bluetooth mutation lock." >&2
+    return 1
+  }
+  bluetooth_lock="${runtime_dir}/omarchy-bluetooth-mutation-${EUID}.lock"
   lock_deadline=$(( $(date +%s) + 30 ))
   old_umask=$(umask)
   umask 077
-  if ! exec 9>>"$bluetooth_lock"; then
+  if [[ -L $bluetooth_lock ]] || ! exec 9>>"$bluetooth_lock"; then
     umask "$old_umask"
     echo "Could not open the Bluetooth mutation lock." >&2
     return 1
@@ -218,12 +228,12 @@ run_control() {
     # Use the owning BlueZ object, including for a device on a secondary
     # controller. Non-interactive bluetoothctl also uses BlueZ's default agent.
     case "$phase" in
-      pair) command=(busctl call org.bluez "$device_path" org.bluez.Device1 Pair) ;;
-      connect) command=(busctl call org.bluez "$device_path" org.bluez.Device1 Connect) ;;
-      disconnect) command=(busctl call org.bluez "$device_path" org.bluez.Device1 Disconnect) ;;
-      remove) command=(busctl call org.bluez "$adapter_path" org.bluez.Adapter1 RemoveDevice o "$device_path") ;;
-      trust) command=(busctl set-property org.bluez "$device_path" org.bluez.Device1 Trusted b true) ;;
-      power) command=(busctl set-property org.bluez "$adapter_path" org.bluez.Adapter1 Powered b true) ;;
+      pair) command=(busctl -- call org.bluez "$device_path" org.bluez.Device1 Pair) ;;
+      connect) command=(busctl -- call org.bluez "$device_path" org.bluez.Device1 Connect) ;;
+      disconnect) command=(busctl -- call org.bluez "$device_path" org.bluez.Device1 Disconnect) ;;
+      remove) command=(busctl -- call org.bluez "$adapter_path" org.bluez.Adapter1 RemoveDevice o "$device_path") ;;
+      trust) command=(busctl -- set-property org.bluez "$device_path" org.bluez.Device1 Trusted b true) ;;
+      power) command=(busctl -- set-property org.bluez "$adapter_path" org.bluez.Adapter1 Powered b true) ;;
       *) return 1 ;;
     esac
   fi
@@ -298,7 +308,7 @@ bluetoothctl_has_device_header() {
 
 adapter_powered() {
   local state
-  state=$(timeout --kill-after=1s 2s busctl get-property \
+  state=$(timeout --kill-after=1s 2s busctl -- get-property \
     org.bluez "$adapter_path" org.bluez.Adapter1 Powered 2>/dev/null 9>&-) || return 1
   [[ $state == "b true" ]]
 }
@@ -313,7 +323,7 @@ ensure_powered() {
     [[ $powered == yes ]] && return 0
   fi
 
-  omarchy-bluetooth-power on >/dev/null 2>&1 9>&- &
+  timeout --kill-after=2s 15s omarchy-bluetooth-power on >/dev/null 2>&1 9>&- &
   active_control_pid=$!
   local power_status=0
   wait "$active_control_pid" || power_status=$?
@@ -333,7 +343,7 @@ ensure_powered() {
 ensure_not_blocked() {
   local info blocked=
   if [[ -n $device_path ]]; then
-    info=$(timeout --kill-after=1s 2s busctl get-property \
+    info=$(timeout --kill-after=1s 2s busctl -- get-property \
       org.bluez "$device_path" org.bluez.Device1 Blocked 2>/dev/null 9>&-) || return 0
     [[ $info == "b true" ]] && blocked=yes
   else
@@ -351,7 +361,7 @@ ensure_not_blocked() {
 device_has_bond() {
   local state status=0 bonded= paired=
   if [[ -n $device_path ]]; then
-    state=$(timeout --kill-after=1s 2s busctl get-property \
+    state=$(timeout --kill-after=1s 2s busctl -- get-property \
       org.bluez "$device_path" org.bluez.Device1 Bonded 2>&1 9>&-) || status=$?
     if (( status == 0 )); then
       [[ $state == "b true" ]]
@@ -365,7 +375,7 @@ device_has_bond() {
     fi
     case "${state,,}" in
       *unknownproperty*|*"unknown property"*|*"no such property"*)
-        state=$(timeout --kill-after=1s 2s busctl get-property \
+        state=$(timeout --kill-after=1s 2s busctl -- get-property \
           org.bluez "$device_path" org.bluez.Device1 Paired 2>/dev/null 9>&-) || return 1
         [[ $state == "b true" ]]
         return

@@ -78,6 +78,8 @@ CursorSurface {
     if (cancellingConnection) return "Cancelling connection…"
     if (action === "forgetting") return "Forgetting…"
     if (action === "disconnecting" || devState === 2) return "Disconnecting…"
+    if (action === "connecting" || (!isConnected && (devState === 3 || dev.pairing === true)))
+      return "Connecting…"
     if (actionFailureMessage !== "") return actionFailureMessage
     if (dev.blocked) return "Blocked"
     if (isConnected) {
@@ -88,14 +90,15 @@ CursorSurface {
       if (details.length > 0) return details.join(" · ")
       return sectionName === "connected" ? "" : "Connected"
     }
-    if (action === "connecting" || devState === 3 || dev.pairing === true)
-      return "Connecting…"
     return ""
   }
 
   readonly property color statusColor: {
+    if (!dev) return Qt.darker(controller.bar.foreground, 1.5)
+    if (action === "connecting" || (!isConnected && (devState === 3 || dev.pairing === true)))
+      return controller.bar.foreground
     if (actionFailureMessage !== "" || (dev && dev.blocked)) return controller.bar.urgent
-    if (isConnected || action !== "" || devState === 3 || dev.pairing === true)
+    if (isConnected || action !== "")
       return controller.bar.foreground
     return Qt.darker(controller.bar.foreground, 1.5)
   }
@@ -236,7 +239,10 @@ CursorSurface {
       }
       onPopupOpenChanged: {
         if (popupOpen) controller.closeAudioProfileMenus(row.rowIndex)
-        controller.audioProfileMenuOpen = popupOpen
+        if (typeof controller.setAudioProfileMenuOpen === "function")
+          controller.setAudioProfileMenuOpen(row, popupOpen)
+        else
+          controller.audioProfileMenuOpen = popupOpen
         if (!popupOpen) controller.restorePanelFocus()
       }
     }
@@ -352,6 +358,10 @@ CursorSurface {
   onRecoveryActionChanged: if (rowSelected
     && (controller.focusedAction === "retry" || controller.focusedAction === "cancel")
     && controller.focusedAction !== recoveryAction) controller.focusedAction = ""
-  Component.onDestruction: if (profileDropdown.popupOpen)
-    controller.audioProfileMenuOpen = false
+  Component.onDestruction: if (profileDropdown.popupOpen) {
+    if (typeof controller.setAudioProfileMenuOpen === "function")
+      controller.setAudioProfileMenuOpen(row, false)
+    else
+      controller.audioProfileMenuOpen = false
+  }
 }

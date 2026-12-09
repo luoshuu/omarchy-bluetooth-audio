@@ -167,6 +167,7 @@ Panel {
   property var pendingAudioProfile: null
   property var unconfirmedAudioProfile: null
   property bool audioProfileMenuOpen: false
+  property var audioProfileMenuOwner: null
   readonly property bool userAudioProfileChangeBusy: pendingAudioProfile !== null
     || manualProfileFallback.collecting
     || (!!bluetoothService && bluetoothService.manualProfileBusy)
@@ -370,7 +371,16 @@ Panel {
       if (items[i] && items[i].localDevicePropertyBusy === true) return true
     return localDevicePropertyBusy
   }
-  readonly property bool audioPolicyPreferenceBusy: pendingAudioPolicy !== null
+  readonly property bool localAudioPolicyPreferenceBusy: audioPolicyPreferenceProc.running
+    || audioPolicyPreferenceProc.collecting || pendingAudioPolicy !== null
+  readonly property bool audioPolicyPreferenceBusy: {
+    if (!bar || typeof bar.moduleWidgets !== "function")
+      return localAudioPolicyPreferenceBusy
+    var items = bar.moduleWidgets(moduleName) || []
+    for (var i = 0; i < items.length; i++)
+      if (items[i] && items[i].localAudioPolicyPreferenceBusy === true) return true
+    return localAudioPolicyPreferenceBusy
+  }
   readonly property bool localDeviceActionBusy: deviceActionProc.running
     || deviceActionProc.collecting || activeDeviceAction !== null
     || (bluetoothService && (Object.keys(bluetoothService.deviceActions).length > 0
@@ -602,7 +612,7 @@ Panel {
   }
 
   function setDeviceAudioPolicy(policy) {
-    if (!deviceDetailsAddress || pendingAudioPolicy
+    if (!deviceDetailsAddress || deviceDetailsControlsBusy || audioPolicyPreferenceBusy
         || Model.audioPolicyOrder().indexOf(policy) < 0) return
     pendingAudioPolicy = {
       address: String(deviceDetailsAddress),
@@ -774,6 +784,16 @@ Panel {
     } else if (operation && operation.id === result.id && pendingAudioProfile)
       audioProfilePendingTimeout.restart()
     audioProfileSettleTimer.restart()
+  }
+
+  function setAudioProfileMenuOpen(owner, isOpen) {
+    if (isOpen) {
+      audioProfileMenuOwner = owner
+      audioProfileMenuOpen = true
+    } else if (!audioProfileMenuOwner || audioProfileMenuOwner === owner) {
+      audioProfileMenuOwner = null
+      audioProfileMenuOpen = false
+    }
   }
 
   function closeAudioProfileMenus(exceptIndex) {
@@ -1227,14 +1247,17 @@ Panel {
   }
 
   function restorePanelFocus() {
-    if (opened) Qt.callLater(function() {
-      if (opened && !audioProfileMenuOpen) keyCatcher.forceActiveFocus()
+    if (opened && (typeof destroying === "undefined" || !destroying)) Qt.callLater(function() {
+      if (root && (typeof root.destroying === "undefined" || !root.destroying)
+          && root.opened && !root.audioProfileMenuOpen)
+        keyCatcher.forceActiveFocus()
     })
   }
 
   function openDeviceDetails(device) {
     if (!device || !device.address) return
     closeAudioProfileMenus(-1)
+    if (typeof audioProfileMenuOwner !== "undefined") audioProfileMenuOwner = null
     audioProfileMenuOpen = false
     deviceDetailsAddress = String(device.address)
     deviceDetailsPath = String(device.dbusPath || "")
@@ -1283,7 +1306,10 @@ Panel {
       }
     }
     deviceDetailsIndex = target
-    Qt.callLater(function() { deviceDetailsView.ensureCursorVisible() })
+    Qt.callLater(function() {
+      if (root && !root.destroying && root.deviceDetailsOpen)
+        deviceDetailsView.ensureCursorVisible()
+    })
   }
 
   function moveDeviceDetailsCursor(delta) {
@@ -1329,7 +1355,11 @@ Panel {
       return
     }
 
-    if (liveDeviceProperty(device, propertyName) === expected) {
+    var currentLive = liveDeviceProperty(device, propertyName)
+    var alreadyMatches = currentLive === expected
+      || (propertyName === "name" && String(value) === "" && expected === ""
+        && Model.normalizedAddress(currentLive) === Model.normalizedAddress(device.address))
+    if (alreadyMatches) {
       devicePropertyError = ""
       if (propertyName === "name") syncAudioControlAliases(device.address, String(value))
       return
@@ -1372,8 +1402,12 @@ Panel {
     var operation = pendingDeviceProperty
     if (!operation || operation.id !== operationId) return
     var liveDevice = deviceByIdentity(operation.address, operation.dbusPath)
-    if (liveDevice && liveDeviceProperty(liveDevice, operation.propertyName)
-        === operation.expected) {
+    var liveValue = liveDevice ? liveDeviceProperty(liveDevice, operation.propertyName) : undefined
+    var reached = !!liveDevice && (liveValue === operation.expected
+      || (operation.propertyName === "name" && String(operation.value) === ""
+        && operation.expected === ""
+        && Model.normalizedAddress(liveValue) === Model.normalizedAddress(operation.address)))
+    if (reached) {
       confirmDeviceProperty(operationId)
       return
     }
@@ -1407,8 +1441,15 @@ Panel {
   // address-matching keys: an input can disappear in A2DP mode while its old
   // alias remains in the store, then return when a duplex codec is selected.
   // An empty alias deletes those entries, matching restore-original-name.
-  function syncAudioControlAliases(address, alias) {
+  function syncAudioControlAliases(address, alias, onlyMissing) {
     if (!audioControlInstalled || !address) return
+    var target = String(alias)
+    if (target !== "" && !Model.safeStoredIdentifier(target, 80)) {
+      if (onlyMissing) return
+      // Names 81-160 bytes are valid in BlueZ but exceed the companion store's
+      // 80-char limit. Clear any stale companion alias so the new BlueZ name wins.
+      target = ""
+    }
     var device = deviceByAddress(address)
     if (!device) return
 
@@ -1425,9 +1466,10 @@ Panel {
     for (var savedIndex = 0; savedIndex < savedNames.length; savedIndex++)
       addName(savedNames[savedIndex])
 
-    var target = String(alias)
     for (var i = 0; i < names.length; i++) {
-      if (String(audioControlAliases[names[i]] || "") === target) continue
+      var existing = String(audioControlAliases[names[i]] || "")
+      if (onlyMissing && existing !== "") continue
+      if (existing === target) continue
       Quickshell.execDetached([
         audioControlService.script,
         "set-alias",
@@ -1437,18 +1479,28 @@ Panel {
     }
   }
 
-  // A profile switch can create an input long after the Bluetooth rename was
-  // committed. Reconcile newly materialized endpoints from BlueZ's persistent
-  // Alias; the companion file watcher makes this idempotent after each write.
+  // A profile switch can create an input long after a rename was committed.
+  // Propagate the companion's own alias (or BlueZ's persistent Alias when no
+  // companion alias exists) only onto missing nodes so companion edits are
+  // never overwritten and names exceeding the companion's 80-char limit never loop.
   function reconcileAudioControlAliases() {
     if (!audioControlInstalled || !isAudioPolicyCoordinator()) return
     var values = connectedDevices || []
     for (var i = 0; i < values.length; i++) {
       var device = values[i]
-      var alias = String(device && device.name || "").trim()
-      var original = String(device && device.deviceName || "").trim()
-      if (alias !== "" && alias !== original)
-        syncAudioControlAliases(device.address, alias)
+      if (!device || !device.address) continue
+      var companionAlias = audioControlAliasFor(device.address)
+      if (companionAlias !== "") {
+        syncAudioControlAliases(device.address, companionAlias, true)
+        continue
+      }
+      var alias = String(device.name || "").trim()
+      var original = String(device.deviceName || "").trim()
+      if (alias !== "" && alias !== original
+          && !(original === ""
+            && Model.normalizedAddress(alias) === Model.normalizedAddress(device.address))
+          && Model.safeStoredIdentifier(alias, 80))
+        syncAudioControlAliases(device.address, alias, true)
     }
   }
 
@@ -1456,6 +1508,14 @@ Panel {
     var device = deviceByIdentity(deviceDetailsAddress, deviceDetailsPath)
     if (!device || deviceDetailsControlsBusy) return
     var requested = deviceDetailsView.renameText().trim()
+    if (requested !== "" && Model.utf8ByteLength(requested) > 160) {
+      devicePropertyError = "Bluetooth device names must be 160 bytes or fewer."
+      return
+    }
+    if (requested !== "" && !Model.safeStoredIdentifier(requested, 160)) {
+      devicePropertyError = "Bluetooth device names cannot contain control characters."
+      return
+    }
     var expected = requested !== "" ? requested : String(device.deviceName || "").trim()
     deviceDetailsView.finishRename(expected)
     updateDeviceProperty("name", requested, expected, "Could not rename this device.")
@@ -1472,8 +1532,11 @@ Panel {
     if (devicePropertyConfirmTimer.operationId === operation.id)
       devicePropertyConfirmTimer.stop()
     var device = deviceByIdentity(operation.address, operation.dbusPath)
-    var matches = device
-      && liveDeviceProperty(device, operation.propertyName) === operation.expected
+    var liveValue = device ? liveDeviceProperty(device, operation.propertyName) : undefined
+    var matches = !!device && (liveValue === operation.expected
+      || (operation.propertyName === "name" && String(operation.value) === ""
+        && operation.expected === ""
+        && Model.normalizedAddress(liveValue) === Model.normalizedAddress(operation.address)))
     pendingDeviceProperty = null
 
     if (matches && operation.propertyName === "name")
@@ -1491,8 +1554,13 @@ Panel {
     var operation = pendingDeviceProperty
     if (!operation) return
     var device = deviceByIdentity(operation.address, operation.dbusPath)
-    if (!device
-        || liveDeviceProperty(device, operation.propertyName) !== operation.expected) return
+    if (!device) return
+    var liveValue = liveDeviceProperty(device, operation.propertyName)
+    var matches = liveValue === operation.expected
+      || (operation.propertyName === "name" && String(operation.value) === ""
+        && operation.expected === ""
+        && Model.normalizedAddress(liveValue) === Model.normalizedAddress(operation.address))
+    if (!matches) return
     devicePropertyConfirmTimer.stop()
     confirmDeviceProperty(operation.id)
   }
@@ -1730,7 +1798,7 @@ Panel {
     var dev = deviceAt(focusSection, selectedIndex)
     if (!dev || !dev.address) return actions
     var recovery = recoveryAction(dev.address, dev.dbusPath)
-    if (recovery !== "") return [recovery, "details"]
+    if (recovery !== "") return ["details", recovery]
     if (focusSection === "connected" && audioUseActionAvailable(dev)) actions.push("audio")
     actions.push("details")
     if (focusSection === "connected" && !audioProfileChangeBusy
@@ -1821,7 +1889,10 @@ Panel {
       audioProfileRefreshTimer.restart()
     } else {
       closeAudioProfileMenus(-1)
+      audioProfileMenuOwner = null
       audioProfileMenuOpen = false
+      phraseSwap.stop()
+      heroStatus.opacity = 1.0
       forgetConfirmationOpen = false
       forgetConfirmationAddress = ""
       forgetConfirmationPath = ""
@@ -2377,6 +2448,10 @@ Panel {
     interval: 4000
     repeat: false
     onTriggered: if (root.pendingAudioProfile) {
+      if (root.audioProfileCommandBusy) {
+        restart()
+        return
+      }
       root.pendingAudioProfile = null
       root.audioProfileSetError = "Could not confirm the Bluetooth audio mode"
     }
@@ -2416,14 +2491,14 @@ Panel {
     id: phraseSwap
     PropertyAnimation {
       target: heroStatus; property: "opacity"
-      to: 0.0; duration: 180; easing.type: Easing.OutQuad
+      to: 0.0; duration: Style.duration(180); easing.type: Easing.OutCubic
     }
     ScriptAction {
       script: root.phraseIndex = (root.phraseIndex + 1) % root.activePhrases.length
     }
     PropertyAnimation {
       target: heroStatus; property: "opacity"
-      to: 1.0; duration: 260; easing.type: Easing.InQuad
+      to: 1.0; duration: Style.duration(260); easing.type: Easing.OutCubic
     }
   }
 

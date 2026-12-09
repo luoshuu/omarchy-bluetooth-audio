@@ -61,6 +61,11 @@ Item {
   }
   signal deviceActionFinished(var operation, var result, var failure)
   property var audioControlService: Plugin.CompanionAudioBridge
+  readonly property var adapter: Bluetooth.defaultAdapter
+  property bool hadAdapter: Bluetooth.defaultAdapter !== null
+  onAdapterChanged: if (adapter !== null) hadAdapter = true
+  property int reconnectDelay: 5000
+  readonly property int maximumReconnectDelay: 30000
   readonly property var devices: Bluetooth.devices ? Bluetooth.devices.values : []
   readonly property var policyEngine: Plugin.BluetoothAudioPolicyRuntime.engine
   readonly property string executable: decodeURIComponent(
@@ -165,6 +170,12 @@ Item {
         || (!active.cancelled && sameActionTarget(active, address, devicePath))) {
       queuedConnection = null
     } else {
+      var queuedKey = actionKey(address)
+      if (deviceActionResults[queuedKey]) {
+        var cleared = Object.assign({}, deviceActionResults)
+        delete cleared[queuedKey]
+        deviceActionResults = cleared
+      }
       queuedConnection = {
         action: action, address: String(address), path: String(devicePath || "")
       }
@@ -309,7 +320,8 @@ Item {
     next[key] = Object.assign({}, operation, { cancelled: true })
     deviceActions = next
     if (fallbackDeviceAction.running) fallbackDeviceAction.stdinEnabled = false
-    else request("device.cancel", { address: operation.address, requestId: operation.requestId })
+    else if (operation.requestId !== "")
+      request("device.cancel", { address: operation.address, requestId: operation.requestId })
     return true
   }
 
@@ -523,6 +535,7 @@ Item {
       }
       ready = true
       error = ""
+      reconnectDelay = 5000
     })
   }
 
@@ -534,6 +547,8 @@ Item {
       if (!result.message) continue
       if (result.cancellationFailed) continue
       var device = findDevice(key, result.path || "")
+      if (result.action === "forget" && !device && hadAdapter && adapter === null)
+        continue
       if (Model.deviceActionReachedState(result.action, device)) {
         delete next[key]
         changed = true
@@ -586,7 +601,11 @@ Item {
       root.buffer = ""
       root.expired = ({})
       root.failPending("Bluetooth service disconnected; check the operation's live state")
-      if (!root.destroying && !reconnectTimer.running) reconnectTimer.start()
+      if (!root.destroying && !reconnectTimer.running) {
+        reconnectTimer.interval = root.reconnectDelay
+        root.reconnectDelay = Math.min(root.reconnectDelay * 2, root.maximumReconnectDelay)
+        reconnectTimer.start()
+      }
     }
   }
   Process {

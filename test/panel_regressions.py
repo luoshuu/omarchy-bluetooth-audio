@@ -944,3 +944,281 @@ ShellRoot {
         events = teardown_log.read_text().splitlines()
         assert events == ["start:connect", "cleanup:connect"], (run_index, events)
     print("PASS: service destruction stops in-flight helper cleanly across teardown runs")
+
+# 7. Audit regression checks: alias reconciliation loop/clobber protection, policy
+#    busy guard, profile pending timeout during busy command, unnamed rename reset,
+#    multi-row menu ownership, and queued replacement failure clearing.
+audit_fixes_qml = r'''
+import QtQuick
+import Quickshell
+import "Model.js" as Model
+
+ShellRoot {
+  id: harness
+  function check(cond, msg) {
+    if (cond) return true
+    console.error("FAIL:", msg)
+    Qt.exit(1)
+    return false
+  }
+
+  QtObject {
+    id: devRenamed
+    property string address: "00:11:22:33:44:55"
+    property string dbusPath: "/org/bluez/hci0/dev_00_11_22_33_44_55"
+    property string name: "BlueZ Alias"
+    property string deviceName: "HW Model"
+    property bool connected: true
+    property bool paired: true
+    property bool bonded: true
+    property bool trusted: true
+    property bool blocked: false
+    property bool wakeAllowed: false
+  }
+  QtObject {
+    id: devLongAlias
+    property string address: "11:22:33:44:55:66"
+    property string dbusPath: "/org/bluez/hci0/dev_11_22_33_44_55_66"
+    property string name: "A".repeat(95)
+    property string deviceName: "HW Long"
+    property bool connected: true
+    property bool paired: true
+    property bool bonded: true
+    property bool trusted: true
+    property bool blocked: false
+    property bool wakeAllowed: false
+  }
+  QtObject {
+    id: devUnnamed
+    property string address: "22:33:44:55:66:77"
+    property string dbusPath: "/org/bluez/hci0/dev_22_33_44_55_66_77"
+    property string name: "Custom Name"
+    property string deviceName: ""
+    property bool connected: true
+    property bool paired: true
+    property bool bonded: true
+    property bool trusted: true
+    property bool blocked: false
+    property bool wakeAllowed: false
+  }
+
+  Item {
+    id: root
+    property bool destroying: false
+    property bool opened: true
+    property var devices: [devRenamed, devLongAlias, devUnnamed]
+    property var connectedDevices: [devRenamed, devLongAlias, devUnnamed]
+    property var bluetoothService: fakeService
+    property bool audioControlInstalled: true
+    property var audioControlAliases: ({ "bluez_output.00_11_22_33_44_55.1": "Companion Label" })
+    property string deviceDetailsAddress: devUnnamed.address
+    property string deviceDetailsPath: devUnnamed.dbusPath
+    readonly property var deviceDetailsRow: {
+      var dev = deviceByIdentity(deviceDetailsAddress, deviceDetailsPath)
+      return dev ? Model.deviceRow(dev) : null
+    }
+    property bool deviceDetailsControlsBusy: false
+    property bool audioPolicyPreferenceBusy: pendingAudioPolicy !== null
+    property var pendingAudioPolicy: null
+    property var pendingDeviceProperty: null
+    property int devicePropertySequence: 0
+    property string devicePropertyError: ""
+    property var audioPreferences: Model.parseAudioPreferences("")
+    property var pendingAudioProfile: ({ address: "001122334455", profile: "headset", id: 1 })
+    property string audioProfileSetError: ""
+    property bool audioProfileCommandBusy: true
+    property bool audioProfileMenuOpen: false
+    property var audioProfileMenuOwner: null
+    property var aliasCalls: []
+    property var policyRequests: []
+    property var propertyRequests: []
+
+    QtObject {
+      id: audioControlService
+      property string script: "__ALIAS_PROBE__"
+    }
+    QtObject {
+      id: fakeService
+      property bool ready: true
+      function request(method, params, cb) {
+        if (method === "policy.set") root.policyRequests = root.policyRequests.concat([params])
+        else if (method === "device.property") {
+          root.propertyRequests = root.propertyRequests.concat([params])
+          if (cb) cb({ outcome: "applied" }, null)
+        }
+        return "req-1"
+      }
+    }
+    QtObject {
+      id: deviceDetailsView
+      property string currentRename: ""
+      function renameText() { return currentRename }
+      function finishRename() {}
+      function updateNameIfIdle() {}
+    }
+    QtObject { id: keyCatcher; function forceActiveFocus() {} }
+    QtObject { id: audioPolicyPreferencesView; function reload() {} }
+    QtObject {
+      id: audioPolicyPreferenceProc
+      property bool running: false
+      property bool collecting: false
+      property var command: []
+      function prepare() {}
+    }
+    QtObject {
+      id: devicePropertyProc
+      property int operationId: 0
+      property bool running: false
+      property var command: []
+      function prepare() {}
+    }
+    Timer { id: devicePropertyConfirmTimer; property int operationId: 0; interval: 4000 }
+    __PENDING_TIMEOUT__
+
+    function isAudioPolicyCoordinator() { return true }
+    function bluetoothAudioSink(dev) {
+      var mac = Model.normalizedAddress(dev.address)
+      if (mac === "001122334455") return { name: "bluez_output.00_11_22_33_44_55.1" }
+      if (mac === "112233445566") return { name: "bluez_output.11_22_33_44_55_66.1" }
+      if (mac === "223344556677") return { name: "bluez_output.22_33_44_55_66_77.1" }
+      return null
+    }
+    function bluetoothAudioSource(dev) {
+      var mac = Model.normalizedAddress(dev.address)
+      if (mac === "001122334455") return { name: "bluez_input.00_11_22_33_44_55.1" }
+      return null
+    }
+    function deviceDisplayName(dev) { return dev ? dev.name : "" }
+    function devicePropertyCommand() { return [] }
+    function pluginScript(name) { return name }
+    function cloneMap(m) { return Model.cloneMap(m) }
+    function applyAudioPolicyOverride() {}
+    function restorePanelFocus() {}
+
+    __METHODS__
+  }
+
+  Service {
+    id: realService
+  }
+
+  Component.onCompleted: {
+    // 1. Companion alias wins and fills missing input node without clobbering existing sink alias,
+    //    while >80-char BlueZ alias is skipped cleanly without looping.
+    root.reconcileAudioControlAliases()
+
+    // 2. Keyboard audio-policy stepping must obey deviceDetailsControlsBusy.
+    root.deviceDetailsControlsBusy = true
+    root.stepDeviceAudioPolicy(1)
+    if (!harness.check(root.policyRequests.length === 0 && root.pendingAudioPolicy === null,
+        "stepDeviceAudioPolicy bypassed deviceDetailsControlsBusy")) return
+    root.deviceDetailsControlsBusy = false
+
+    // 3. audioProfilePendingTimeout must not clear pendingAudioProfile while command is busy.
+    audioProfilePendingTimeout.triggered()
+    if (!harness.check(root.pendingAudioProfile !== null && root.audioProfileSetError === "",
+        "audioProfilePendingTimeout cleared pending profile while command was still running")) return
+    root.audioProfileCommandBusy = false
+    audioProfilePendingTimeout.triggered()
+    if (!harness.check(root.pendingAudioProfile === null && root.audioProfileSetError !== "",
+        "audioProfilePendingTimeout did not fire after command completed")) return
+
+    // 4. Rename validation rejects >160 UTF-8 bytes and bidi characters.
+    deviceDetailsView.currentRename = "耳".repeat(60)
+    root.commitDeviceRename()
+    if (!harness.check(root.propertyRequests.length === 0 && root.devicePropertyError.indexOf("160 bytes") >= 0,
+        "commitDeviceRename did not reject >160 UTF-8 bytes")) return
+    deviceDetailsView.currentRename = "Headset\u202e"
+    root.commitDeviceRename()
+    if (!harness.check(root.propertyRequests.length === 0 && root.devicePropertyError.indexOf("control") >= 0,
+        "commitDeviceRename did not reject bidi control character")) return
+
+    // 5. Resetting alias on an unnamed device (deviceName === "") succeeds when BlueZ restores MAC,
+    //    and subsequent alias reconciliation must NOT write that MAC back as a companion alias.
+    deviceDetailsView.currentRename = ""
+    root.commitDeviceRename()
+    if (!harness.check(root.propertyRequests.length === 1 && root.pendingDeviceProperty !== null,
+        "Unnamed device rename reset did not dispatch")) return
+    devUnnamed.name = "22-33-44-55-66-77"
+    root.confirmDevicePropertyIfReached()
+    if (!harness.check(root.pendingDeviceProperty === null && root.devicePropertyError === "",
+        "Unnamed device reset failed confirmation when BlueZ exposed MAC fallback")) return
+    root.reconcileAudioControlAliases()
+
+    // 5b. Explicit 81-160 char rename must clear a stale companion alias so the new BlueZ name wins.
+    root.syncAudioControlAliases(devRenamed.address, "B".repeat(90), false)
+
+    // 6. Multi-row audioProfileMenuOpen ownership prevents row A close from clobbering row B.
+    var rowA = { id: "A" }
+    var rowB = { id: "B" }
+    root.setAudioProfileMenuOpen(rowA, true)
+    root.setAudioProfileMenuOpen(rowB, true)
+    root.setAudioProfileMenuOpen(rowA, false)
+    if (!harness.check(root.audioProfileMenuOpen === true && root.audioProfileMenuOwner === rowB,
+        "Closing row A clobbered row B's open profile menu")) return
+    root.setAudioProfileMenuOpen(rowB, false)
+    if (!harness.check(root.audioProfileMenuOpen === false,
+        "Closing active menu owner did not clear audioProfileMenuOpen")) return
+
+    // 7. Queueing a replacement connection clears stale error on the queued device.
+    realService.deviceActions = {
+      "001122334455": { action: "connect", address: "00:11:22:33:44:55", path: "", pending: "connecting", cancelled: false, requestId: "" }
+    }
+    realService.deviceActionResults = {
+      "112233445566": { action: "connect", path: "", message: "Previous error", outcome: "rejected" }
+    }
+    realService.chooseDeviceConnection("connect", "11:22:33:44:55:66", "")
+    if (!harness.check(!realService.deviceActionResults["112233445566"]
+        && realService.queuedConnection !== null
+        && realService.queuedConnection.address === "11:22:33:44:55:66",
+        "Queued replacement did not clear stale failure for the target device")) return
+
+    finishDelay.start()
+  }
+
+  Timer {
+    id: finishDelay
+    interval: 200
+    onTriggered: {
+      console.info("PASS: audit regression fixes verified in QML")
+      Qt.quit()
+    }
+  }
+  Timer { interval: 5000; running: true; onTriggered: Qt.exit(1) }
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix="bt-reg-audit-") as tmp7:
+    work7 = Path(tmp7)
+    stage_policy_sources(work7)
+    shutil.copy2(ROOT / "Service.qml", work7 / "Service.qml")
+    alias_calls_log = work7 / "alias-calls.log"
+    alias_probe = work7 / "alias-probe"
+    alias_probe.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{alias_calls_log}\"\n")
+    alias_probe.chmod(0o755)
+    pending_timeout_block = panel_block(
+        r"^  Timer \{\n    id: audioProfilePendingTimeout\n.*?^  \}",
+        "audioProfilePendingTimeout",
+    )
+    rendered_audit = (
+        audit_fixes_qml
+        .replace("__ALIAS_PROBE__", str(alias_probe))
+        .replace("__PENDING_TIMEOUT__", pending_timeout_block)
+        .replace("__METHODS__", "\n".join(panel_method(m) for m in (
+            "deviceByPath", "deviceByAddress", "deviceByIdentity",
+            "audioControlAliasFor", "syncAudioControlAliases", "reconcileAudioControlAliases",
+            "deviceAudioPolicy", "setDeviceAudioPolicy", "stepDeviceAudioPolicy",
+            "setAudioProfileMenuOpen", "sameDetailsTarget", "liveDeviceProperty",
+            "updateDeviceProperty", "finishDeviceProperty", "commitDeviceRename",
+            "confirmDeviceProperty", "confirmDevicePropertyIfReached",
+        )))
+    )
+    run_quickshell(work7, rendered_audit, "PASS: audit regression fixes verified in QML")
+    alias_lines = alias_calls_log.read_text().splitlines() if alias_calls_log.exists() else []
+    assert sorted(alias_lines) == sorted([
+        "set-alias bluez_input.00_11_22_33_44_55.1 Companion Label",
+        "set-alias bluez_output.22_33_44_55_66_77.1 Custom Name",
+        "set-alias bluez_input.00_11_22_33_44_55.1 Companion Label",
+        "set-alias bluez_output.00_11_22_33_44_55.1 ",
+    ]), alias_lines
+    print("PASS: alias reconciliation preserves companion aliases and skips oversized names")

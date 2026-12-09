@@ -207,6 +207,50 @@ def failed_stream_inventory_during_cleanup(work, env):
     print("PASS: pre-switch cleanup restores endpoints when stream inventory fails")
 
 
+def sigterm_stops_in_flight_set_card_profile(work, env):
+    env.update(AUDIO_CONTROL_PROFILE_SET_DELAY="1.5",
+               AUDIO_CONTROL_PROFILE_READ_DELAY="0")
+    mutations = work / "mutations"
+    with subprocess.Popen([SCRIPTS / "audio-profile-set",
+                           "bluez_card.00_11_22_33_44_55", PROFILE],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as proc:
+        deadline = time.monotonic() + 5
+        while (not mutations.exists()
+               or f"start:set-card-profile bluez_card.00_11_22_33_44_55 {PROFILE}"
+                  not in mutations.read_text().splitlines()):
+            assert time.monotonic() < deadline, "forward set-card-profile did not start"
+            time.sleep(.01)
+        proc.terminate()
+        proc.communicate(timeout=10)
+        assert proc.returncode != 0
+    writes = mutations.read_text().splitlines()
+    # The forward set-card-profile must be killed before completing so it can
+    # never land after rollback restores the previous profile.
+    assert f"set-card-profile bluez_card.00_11_22_33_44_55 {PROFILE}" not in writes, writes
+    assert "set-card-profile bluez_card.00_11_22_33_44_55 a2dp-sink-aac" in writes, writes
+    assert writes[-1] == "set-sink-input-mute 300 false", writes
+    print("PASS: SIGTERM reaps in-flight set-card-profile before rollback")
+
+
+def audio_profile_set_tmp_lock_isolation(work, env):
+    isolated_env = {k: v for k, v in env.items() if k != "XDG_RUNTIME_DIR"}
+    isolated_env["AUDIO_CONTROL_PROFILE_READ_DELAY"] = "0"
+    isolated_env["AUDIO_CONTROL_PROFILE_ROLLBACK_SOURCE_READ_FAIL"] = "0"
+    shared_tmp_lock = Path("/tmp/omarchy-audio-mutation.lock")
+    existed_before = shared_tmp_lock.exists()
+    result = subprocess.run([SCRIPTS / "audio-profile-set",
+                             "bluez_card.00_11_22_33_44_55", PROFILE],
+                            env=isolated_env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    if not existed_before:
+        assert not shared_tmp_lock.exists(), "Created shared unsuffixed lock in /tmp"
+    private_dir = Path(f"/tmp/omarchy-audio-{os.geteuid()}")
+    assert private_dir.is_dir() and not private_dir.is_symlink()
+    assert (private_dir.stat().st_mode & 0o077) == 0
+    print("PASS: audio-profile-set isolates /tmp fallback locks per user")
+
+
 for during_rollback in (False, True):
     for scenario in (backend_to_panel, fallback_to_backend):
         with tempfile.TemporaryDirectory(prefix="bluetooth-rollback-") as directory:
@@ -220,7 +264,10 @@ for after_write in ("set-sink-volume", "set-source-volume"):
         (work / "profile").write_text("old\n")
         replaced_microphone(work, test_environment(work, False), after_write)
 
-for scenario in (failed_stream_inventory_during_cleanup, backend_shutdown_with_slow_rollback):
+for scenario in (failed_stream_inventory_during_cleanup,
+                 backend_shutdown_with_slow_rollback,
+                 sigterm_stops_in_flight_set_card_profile,
+                 audio_profile_set_tmp_lock_isolation):
     with tempfile.TemporaryDirectory(prefix="bluetooth-rollback-") as directory:
         work = Path(directory)
         (work / "profile").write_text("old\n")

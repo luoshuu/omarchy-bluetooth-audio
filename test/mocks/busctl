@@ -1,5 +1,20 @@
 #!/bin/bash
 
+had_delimiter=false
+if [[ ${1:-} == -- ]]; then
+  had_delimiter=true
+  shift
+fi
+
+if [[ $had_delimiter == false ]]; then
+  for arg in "$@"; do
+    if [[ $arg == -* ]]; then
+      echo "Unexpected busctl option without --: $arg" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [[ -n ${BLUETOOTH_ACTION_LOG:-} ]]; then
   printf '%s\n' "$*" >>"$BLUETOOTH_ACTION_LOG"
   case "${1:-}:${5:-}" in

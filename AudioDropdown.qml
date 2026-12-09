@@ -227,6 +227,10 @@ Item {
           if (target.visible && target.enabled) target.forceActiveFocus()
         }
         function move(step) {
+          if (list.count <= 0) {
+            list.currentIndex = -1
+            return
+          }
           list.currentIndex = Math.max(0, Math.min(list.count - 1, list.currentIndex + step))
         }
 
@@ -288,7 +292,8 @@ Item {
                 list.forceActiveFocus()
               }
             }
-            onAccepted: if (list.currentIndex >= 0) root.commit(list.model[list.currentIndex])
+            onAccepted: if (list.currentIndex >= 0 && list.currentIndex < list.model.length)
+              root.commit(list.model[list.currentIndex])
           }
 
           Button {
@@ -326,7 +331,11 @@ Item {
             keyNavigationEnabled: false
             readonly property bool overflows: count * root.popupRowHeight > height
             readonly property real optionWidth: width - (overflows ? scrollbar.width + Style.space(3) : 0)
-            readonly property int hoveredIndex: listHover.hovered && listHover.point.position.x < optionWidth
+            readonly property bool pointerOverOptions: !overflows
+              || (root.LayoutMirroring.enabled
+                ? listHover.point.position.x >= scrollbar.width + Style.space(3)
+                : listHover.point.position.x < optionWidth)
+            readonly property int hoveredIndex: listHover.hovered && pointerOverOptions
               ? indexAt(listHover.point.position.x + contentX, listHover.point.position.y + contentY) : -1
             property bool keyboardNavigating: false
             model: {
@@ -377,12 +386,12 @@ Item {
                 if (currentIndex <= 0 && root.searchable) search.forceActiveFocus()
                 else menu.move(-1)
               } else if (key === Qt.Key_Down || event.text === "j") menu.move(1)
-              else if (key === Qt.Key_Home) currentIndex = 0
+              else if (key === Qt.Key_Home) currentIndex = count > 0 ? 0 : -1
               else if (key === Qt.Key_End) currentIndex = count - 1
               else if (key === Qt.Key_PageUp) menu.move(-Math.max(1, Math.floor(height / root.popupRowHeight)))
               else if (key === Qt.Key_PageDown) menu.move(Math.max(1, Math.floor(height / root.popupRowHeight)))
               else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
-                if (currentIndex >= 0) root.commit(model[currentIndex])
+                if (currentIndex >= 0 && currentIndex < model.length) root.commit(model[currentIndex])
               } else if (root.searchable && event.text === "/") search.forceActiveFocus()
               else return
               keyboardNavigating = true
@@ -396,6 +405,7 @@ Item {
               readonly property bool selected: root.isSelected(modelData)
               readonly property bool hot: list.keyboardNavigating
                 ? list.activeFocus && ListView.isCurrentItem : list.hoveredIndex === index
+              x: root.LayoutMirroring.enabled && list.overflows ? scrollbar.width + Style.space(3) : 0
               width: list.optionWidth
               height: root.popupRowHeight
               radius: Style.cornerRadius

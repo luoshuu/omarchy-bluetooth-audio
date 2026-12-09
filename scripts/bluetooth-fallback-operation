@@ -2,10 +2,11 @@
 
 # Quickshell can kill its direct child during teardown. Run the supervisor in
 # its own session and use the Process stdin pipe to detect loss of its owner.
-if [[ $1 != --supervise ]]; then
+if [[ ${1:-} != --supervise ]]; then
   exec setsid --fork --wait -- "$0" --supervise "$@"
 fi
 shift
+(( $# >= 1 )) || exit 1
 
 # With a pipe, an immediate read-ready result is EOF (or an owner asking to
 # cancel). Avoid starting any work when teardown won the startup race.
@@ -19,6 +20,7 @@ child_pid=
 cancelled=false
 
 cancel() {
+  trap ':' TERM
   cancelled=true
   if [[ -n $child_pid ]]; then kill -TERM "$child_pid" 2>/dev/null || true; fi
 }
@@ -38,12 +40,13 @@ run_child() {
   local status=0
   if "$cancelled"; then cancel; fi
   wait "$child_pid" || status=$?
-  # A trapped signal interrupts Bash's wait before the helper exits. Reap it
-  # after its cleanup, and carry the helper's actual status back to QML.
-  if "$cancelled"; then
+  # A trapped signal interrupts Bash's wait before the helper exits. Only
+  # re-wait if the prior wait was interrupted by a signal and the child is
+  # still unreaped, so a late cancellation never clobbers its exit status with 127.
+  while "$cancelled" && (( status > 128 )) && kill -0 "$child_pid" 2>/dev/null; do
     status=0
     wait "$child_pid" || status=$?
-  fi
+  done
   child_pid=
   return "$status"
 }
@@ -59,16 +62,31 @@ exec 3<&-
 
 # Use the same lock as the Rust worker so a recovered backend waits for
 # fallback cleanup. Bash allocates this descriptor above the helpers' 7–9.
-lock_dir=/tmp
+lock_dir=
 for candidate in "${XDG_RUNTIME_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:+${HOME}/.cache}"; do
-  if [[ -d $candidate && -w $candidate && -x $candidate ]]; then
+  if [[ -n $candidate && -d $candidate && -w $candidate && -x $candidate ]]; then
     lock_dir=$candidate
     break
   fi
 done
+if [[ -z $lock_dir ]]; then
+  lock_dir="/tmp/omarchy-bluetooth-${EUID}"
+  mkdir -p -m 700 -- "$lock_dir" 2>/dev/null || true
+  if [[ -L $lock_dir || ! -d $lock_dir || ! -O $lock_dir || ! -w $lock_dir || ! -x $lock_dir ]] \
+      || ! chmod 700 -- "$lock_dir" 2>/dev/null \
+      || [[ $(stat -Lc %a -- "$lock_dir" 2>/dev/null) != 700 ]]; then
+    echo "Could not open the Bluetooth service lock" >&2
+    exit 1
+  fi
+fi
+service_lock="$lock_dir/omarchy-bluetooth-service-${EUID}.lock"
 umask_before_lock=$(umask)
 umask 077
-exec {lock_fd}>>"$lock_dir/omarchy-bluetooth-service-${EUID}.lock" || exit 1
+if [[ -L $service_lock ]] || ! exec {lock_fd}>>"$service_lock"; then
+  umask "$umask_before_lock"
+  echo "Could not open the Bluetooth service lock" >&2
+  exit 1
+fi
 umask "$umask_before_lock"
 if ! run_child flock -w 30 "$lock_fd"; then
   if "$cancelled"; then exit 130; fi

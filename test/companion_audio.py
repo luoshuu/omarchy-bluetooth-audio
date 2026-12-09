@@ -290,6 +290,20 @@ printf '%s\n' "$@" >> "$BT_ALIAS_LOG"
         with AudioSocket(runtime / f"backend-{ambiguous_build[:24]}.sock", ambiguous_build):
             assert bridge("default.compat", json.dumps(OUTPUT))["error"]["code"] == "not_ready"
 
+        # A stale dead versioned socket (ECONNREFUSED) must fall through to the live fallback socket.
+        stale_sock = socket.socket(socket.AF_UNIX)
+        stale_sock.bind(str(installed_socket))
+        stale_sock.close()
+        try:
+            assert bridge("status")["result"]["ready"] is True
+            assert bridge("devices.forget", json.dumps({"address": ADDRESS}))["result"]["outcome"] == "applied"
+        finally:
+            installed_socket.unlink(missing_ok=True)
+
+        # Malformed JSON parameters must return a structured JSON failure instead of a traceback.
+        bad_json = bridge("default.compat", "{not-json")
+        assert bad_json["error"]["code"] == "invalid_params" and bad_json["error"]["outcome"] == "rejected", bad_json
+
         stage_policy_sources(work)
         shutil.copy2(ROOT / "Service.qml", work / "Service.qml")
         shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", bin_dir)

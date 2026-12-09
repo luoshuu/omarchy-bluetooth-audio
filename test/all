@@ -585,6 +585,15 @@ assert.match(controllerSource, /visible: adapter !== null \|\| radioBlocked/)
 assert.match(controllerSource, /if \(radioBlocked\) Quickshell\.execDetached\(\["omarchy-bluetooth-power", "on"\]\)/)
 assert.match(controllerSource, /RfkillMonitor\s*\{\s*id: rfkillMonitor\s*active: !root\.adapter/)
 
+assert.deepEqual(model.parseDeviceAliases(JSON.stringify({
+  devices: { aliases: { 'bluez_output.00_11_22_33_44_55.1': 'Studio', '__proto__': 'polluted' } }
+})), { 'bluez_output.00_11_22_33_44_55.1': 'Studio' })
+assert.deepEqual(model.parseDeviceAliases('x'.repeat(1048577)), {})
+assert.equal(model.utf8ByteLength('abc'), 3)
+assert.equal(model.utf8ByteLength('é'), 2)
+assert.equal(model.utf8ByteLength('耳'), 3)
+assert.equal(model.utf8ByteLength('🎧'), 4)
+
 assert.equal(model.deviceIconGlyph('audio-headset', 'Galaxy Buds FEee', true), '󰋋')
 assert.equal(model.deviceIconGlyph('audio-headset', 'MOMENTUM 4', false), '󰋋')
 assert.equal(model.deviceIconGlyph('audio-card', 'GoogleTV3764', false), '󰍹')
@@ -979,6 +988,105 @@ fi
 [[ ! -s $bluetooth_property_log && $(<"$bluetooth_property_error") == \
   "Bluetooth device names cannot contain control characters." ]] \
   || fail "Bluetooth device name validation"
+
+# Option-like names must pass through busctl -- without being parsed as flags.
+for option_name in "--help" "--host=attacker" "-Desk speaker"; do
+  : >"$bluetooth_property_log"
+  BLUETOOTH_PROPERTY_LOG="$bluetooth_property_log" \
+    PATH="$TEST_DIR/mocks:$PATH" \
+    "$ROOT/scripts/bluetooth-device-property" \
+      name /org/bluez/hci0/dev_00_11_22_33_44_55 "$option_name" \
+      || fail "option-like Bluetooth device name was rejected: $option_name"
+  [[ $(<"$bluetooth_property_log") == \
+    "set-property org.bluez /org/bluez/hci0/dev_00_11_22_33_44_55 org.bluez.Device1 Alias s $option_name" ]] \
+    || fail "option-like Bluetooth device name log mismatch: $option_name"
+done
+
+# Reject bidi control characters and names exceeding 160 UTF-8 bytes.
+: >"$bluetooth_property_log"
+if BLUETOOTH_PROPERTY_LOG="$bluetooth_property_log" \
+  PATH="$TEST_DIR/mocks:$PATH" \
+  "$ROOT/scripts/bluetooth-device-property" \
+    name /org/bluez/hci0/dev_00_11_22_33_44_55 $'Headset\u202e' \
+      > /dev/null 2>"$bluetooth_property_error"; then
+  fail "Bluetooth device name with bidi control was accepted"
+fi
+[[ ! -s $bluetooth_property_log && $(<"$bluetooth_property_error") == \
+  "Bluetooth device names cannot contain control characters." ]] \
+  || fail "Bluetooth device bidi name validation"
+
+: >"$bluetooth_property_log"
+long_utf8_name=$(python3 -c 'print("耳" * 60)')
+if BLUETOOTH_PROPERTY_LOG="$bluetooth_property_log" \
+  PATH="$TEST_DIR/mocks:$PATH" \
+  "$ROOT/scripts/bluetooth-device-property" \
+    name /org/bluez/hci0/dev_00_11_22_33_44_55 "$long_utf8_name" \
+      > /dev/null 2>"$bluetooth_property_error"; then
+  fail "Bluetooth device name over 160 UTF-8 bytes was accepted"
+fi
+[[ ! -s $bluetooth_property_log && $(<"$bluetooth_property_error") == \
+  "Bluetooth device names must be 160 bytes or fewer." ]] \
+  || fail "Bluetooth device byte-length validation"
+
+# Duplicate SIGTERM during fallback cleanup must still reap the child completely.
+dup_term_dir=$(mktemp -d)
+dup_term_log="$dup_term_dir/cleanup.log"
+dup_sup_pid_file="$dup_term_dir/supervisor.pid"
+cat >"$dup_term_dir/slow-cleanup" <<'SH'
+#!/bin/bash
+child=
+trap 'trap ":" TERM; [[ -z $child ]] || kill "$child" 2>/dev/null || true; sleep 0.25; echo done >>"$DUP_TERM_LOG"; exit 130' TERM
+echo "$PPID" >"$DUP_SUP_PID_FILE"
+echo started >>"$DUP_TERM_LOG"
+sleep 5 &
+child=$!
+wait "$child"
+SH
+chmod +x "$dup_term_dir/slow-cleanup"
+exec 6> >(DUP_TERM_LOG="$dup_term_log" DUP_SUP_PID_FILE="$dup_sup_pid_file" \
+  XDG_RUNTIME_DIR="$dup_term_dir" \
+  "$ROOT/scripts/bluetooth-fallback-operation" "$dup_term_dir/slow-cleanup")
+dup_fb_pid=$!
+for (( i = 0; i < 60; i++ )); do
+  [[ -s $dup_sup_pid_file && -f $dup_term_log ]] && grep -q '^started$' "$dup_term_log" && break
+  sleep 0.02
+done
+grep -q '^started$' "$dup_term_log" || fail "fallback duplicate-TERM helper did not start"
+dup_sup_pid=$(<"$dup_sup_pid_file")
+exec 6>&-
+kill -TERM "$dup_sup_pid" 2>/dev/null || true
+sleep 0.03
+kill -TERM "$dup_sup_pid" 2>/dev/null || true
+dup_rc=0
+wait "$dup_fb_pid" || dup_rc=$?
+(( dup_rc == 130 )) || fail "fallback duplicate-TERM exit code was $dup_rc, expected 130"
+grep -q '^done$' "$dup_term_log" || fail "fallback supervisor exited before child finished cleanup"
+
+# Exit code 131 (cancel_failed) must not be clobbered to 127 when cancellation arrives cleanly.
+cat >"$dup_term_dir/cancel-fail-131" <<'SH'
+#!/bin/bash
+child=
+trap 'trap ":" TERM; [[ -z $child ]] || kill "$child" 2>/dev/null || true; sleep 0.05; exit 131' TERM
+echo "$PPID" >"$DUP_SUP_PID_FILE"
+sleep 5 &
+child=$!
+wait "$child"
+SH
+chmod +x "$dup_term_dir/cancel-fail-131"
+: >"$dup_sup_pid_file"
+exec 6> >(DUP_SUP_PID_FILE="$dup_sup_pid_file" XDG_RUNTIME_DIR="$dup_term_dir" \
+  "$ROOT/scripts/bluetooth-fallback-operation" "$dup_term_dir/cancel-fail-131")
+dup_fb_pid=$!
+for (( i = 0; i < 60; i++ )); do
+  [[ -s $dup_sup_pid_file ]] && break
+  sleep 0.02
+done
+[[ -s $dup_sup_pid_file ]] || fail "fallback cancel-failed helper did not start"
+exec 6>&-
+dup_rc=0
+wait "$dup_fb_pid" || dup_rc=$?
+(( dup_rc == 131 )) || fail "fallback cancel-failed exit code was $dup_rc, expected 131"
+rm -rf -- "$dup_term_dir"
 echo "PASS: result-aware Bluetooth device properties"
 
 printf '%s\n' '{"bluetoothProfiles":{"00:11:22:33:44:55":"a2dp-sink-aac","bad":"invalid","zz001122334455":"invalid","112233445566":7},"bluetoothAudioPolicies":{"AA-BB-CC-DD-EE-FF":"output","deadbeef":"output","zz001122334455":"output"}}' >"$sanitized_preferences"

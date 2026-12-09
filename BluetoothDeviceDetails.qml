@@ -101,7 +101,7 @@ Item {
           id: backButton
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
-          text: "←"
+          text: Commons.I18n.rightToLeft ? "→" : "←"
           tooltipText: "Back to Bluetooth devices"
           foreground: controller.bar.foreground
           fontFamily: controller.bar.fontFamily
@@ -197,6 +197,7 @@ Item {
         TextField {
           id: nameField
           width: parent.width
+          maximumLength: 160
           enabled: !!controller.deviceDetailsRow && !controller.deviceDetailsControlsBusy
           opacity: enabled ? 1 : 0.55
           placeholderText: controller.deviceDetailsRow

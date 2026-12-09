@@ -4,6 +4,7 @@
 # omarchy:group=audio
 
 set -o pipefail
+export LC_ALL=C
 
 timeout --kill-after=1s 2 pactl -f json list cards 2>/dev/null | jq -c '
   # UCM cards name their ports "[Out] Speaker"/"[In] Mic", whereas

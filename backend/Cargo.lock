@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "omarchy-bluetooth-service"
-version = "0.1.0"
+version = "0.7.2"
 dependencies = [
  "libc",
  "serde",

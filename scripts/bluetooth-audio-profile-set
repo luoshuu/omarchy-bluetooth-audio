@@ -13,6 +13,7 @@ if (( $# != 2 )) || [[ ! $address =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ || -z 
 fi
 
 set -euo pipefail
+export LC_ALL=C
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 card=$("$script_dir/bluetooth-audio-profiles" | jq -r --arg address "$address" --arg profile "$profile" '
@@ -40,6 +41,7 @@ cancel_profile_set() {
 }
 trap cancel_profile_set INT TERM HUP
 
+[[ $profile_set_cancelled == false ]] || exit 130
 "$script_dir/audio-profile-set" "$card" "$profile" &
 profile_set_pid=$!
 [[ $profile_set_cancelled == false ]] || cancel_profile_set

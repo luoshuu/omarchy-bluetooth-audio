@@ -71,6 +71,26 @@ function normalizedIdentity(value) {
     .replace(/[\x00-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+/g, " ").trim()
 }
 
+function utf8ByteLength(value) {
+  var text = String(value || "")
+  var bytes = 0
+  for (var i = 0; i < text.length; i++) {
+    var code = text.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      var next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else bytes += 3
+  }
+  return bytes
+}
+
 function safeStoredIdentifier(value, maximum) {
   return typeof value === "string" && value.length > 0 && value.length <= maximum
     && !/[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value)
@@ -524,8 +544,10 @@ function isAudioDevice(iconName, name) {
 // instead of breaking labels here.
 function parseDeviceAliases(raw) {
   var parsed
+  var text = String(raw || "{}")
+  if (text.length > 1048576) text = "{}"
   try {
-    parsed = JSON.parse(String(raw || "{}"))
+    parsed = JSON.parse(text)
   } catch (e) {
     parsed = {}
   }
@@ -538,6 +560,7 @@ function parseDeviceAliases(raw) {
 
   var aliases = {}
   for (var node in rawAliases) {
+    if (node === "__proto__" || node === "constructor" || node === "prototype") continue
     var label = rawAliases[node]
     var trimmed = typeof label === "string" ? label.trim() : ""
     if (safeStoredIdentifier(node, 160) && safeStoredIdentifier(trimmed, 80))
@@ -851,6 +874,8 @@ if (typeof module !== "undefined") {
     normalizedAddress: normalizedAddress,
     textContainsAddress: textContainsAddress,
     textContainsAnyAddress: textContainsAnyAddress,
+    utf8ByteLength: utf8ByteLength,
+    safeStoredIdentifier: safeStoredIdentifier,
     parseAudioPreferences: parseAudioPreferences,
     parseAudioPolicyOverrides: parseAudioPolicyOverrides,
     mergeAudioPreferences: mergeAudioPreferences,

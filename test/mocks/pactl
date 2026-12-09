@@ -156,6 +156,10 @@ if [[ -n ${AUDIO_CONTROL_PROFILE_LOG:-} && -n ${AUDIO_CONTROL_PROFILE_STATE:-} ]
       exit 0
       ;;
     set-card-profile\ *)
+      if [[ -n ${AUDIO_CONTROL_PROFILE_SET_DELAY:-} && ${3:-} != a2dp-sink-aac ]]; then
+        printf 'start:%s\n' "$*" >>"$AUDIO_CONTROL_PROFILE_LOG"
+        sleep "$AUDIO_CONTROL_PROFILE_SET_DELAY"
+      fi
       printf '%s\n' "$*" >>"$AUDIO_CONTROL_PROFILE_LOG"
       [[ ${AUDIO_CONTROL_PROFILE_SET_FAIL:-0} != 1 ]] || exit 1
       [[ ${AUDIO_CONTROL_PROFILE_IGNORE_SET:-0} != 1 ]] || exit 0

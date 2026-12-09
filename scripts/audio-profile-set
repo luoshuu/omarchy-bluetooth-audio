@@ -14,33 +14,73 @@ if (( $# != 2 )) || [[ -z $card || -z $profile ]]; then
 fi
 
 set -o pipefail
+export LC_ALL=C
 
 # The companion audio plugin uses this same per-user lock for profile, port,
 # default-device, and stream-routing mutations. Joining it prevents an external
 # audio action from recreating endpoints halfway through this transaction even
 # when the QML instances themselves are perfectly serialized.
-profile_lock=${XDG_RUNTIME_DIR:-/tmp}/omarchy-audio-mutation-${UID}.lock
-exec 8>>"$profile_lock" || {
+using_runtime_dir=false
+if [[ -n ${XDG_RUNTIME_DIR:-} && -d ${XDG_RUNTIME_DIR} && -w ${XDG_RUNTIME_DIR} && -x ${XDG_RUNTIME_DIR} ]]; then
+  lock_dir=${XDG_RUNTIME_DIR}
+  using_runtime_dir=true
+else
+  lock_dir="/tmp/omarchy-audio-${EUID}"
+  mkdir -p -m 700 -- "$lock_dir" 2>/dev/null || true
+  if [[ -L $lock_dir || ! -d $lock_dir || ! -O $lock_dir || ! -w $lock_dir || ! -x $lock_dir ]] \
+      || ! chmod 700 -- "$lock_dir" 2>/dev/null \
+      || [[ $(stat -Lc %a -- "$lock_dir" 2>/dev/null) != 700 ]]; then
+    echo "Could not open the audio mutation lock" >&2
+    exit 1
+  fi
+fi
+
+old_umask=$(umask)
+umask 077
+profile_lock="${lock_dir}/omarchy-audio-mutation-${EUID}.lock"
+if [[ -L $profile_lock ]] || ! exec 8>>"$profile_lock"; then
+  umask "$old_umask"
   echo "Could not open the audio mutation lock" >&2
   exit 1
-}
+fi
+umask "$old_umask"
 flock -w 5 8 || {
   echo "Another audio change is still finishing" >&2
   exit 1
 }
-# Draft Rust releases also hold an unsuffixed lock. Keep both during the
-# cross-plugin migration so either installed audio version serializes with us.
-service_lock=${XDG_RUNTIME_DIR:-/tmp}/omarchy-audio-mutation.lock
-exec 7>>"$service_lock" || {
-  echo "Could not open the audio service mutation lock" >&2
-  exit 1
-}
-flock -w 5 7 || {
-  echo "Another audio change is still finishing" >&2
-  exit 1
-}
+# Draft Rust releases also hold an unsuffixed lock inside the per-user
+# XDG_RUNTIME_DIR. Keep both during the cross-plugin migration, but never
+# create an unsuffixed shared lock outside the user's private runtime dir.
+if [[ $using_runtime_dir == true ]]; then
+  service_lock="${lock_dir}/omarchy-audio-mutation.lock"
+  old_umask=$(umask)
+  umask 077
+  if [[ -L $service_lock ]] || ! exec 7>>"$service_lock"; then
+    umask "$old_umask"
+    echo "Could not open the audio service mutation lock" >&2
+    exit 1
+  fi
+  umask "$old_umask"
+  flock -w 5 7 || {
+    echo "Another audio change is still finishing" >&2
+    exit 1
+  }
+else
+  exec 7>/dev/null
+fi
 
+main_pid=$BASHPID
+active_pactl_pid=
+in_cleanup=false
 run_pactl() {
+  if [[ $in_cleanup == false && $BASHPID == "$main_pid" ]]; then
+    local status=0
+    timeout --kill-after=1s 2 pactl "$@" 7>&- 8>&- &
+    active_pactl_pid=$!
+    wait "$active_pactl_pid" || status=$?
+    active_pactl_pid=
+    return "$status"
+  fi
   timeout --kill-after=1s 2 pactl "$@" 7>&- 8>&-
 }
 
@@ -552,12 +592,34 @@ rollback_profile() {
   [[ $rollback_complete == true ]]
 }
 
+reap_active_pactl() {
+  if [[ -n $active_pactl_pid ]]; then
+    local rc=0
+    kill -TERM "$active_pactl_pid" >/dev/null 2>&1 || true
+    while kill -0 "$active_pactl_pid" 2>/dev/null; do
+      rc=0
+      wait "$active_pactl_pid" >/dev/null 2>&1 && break || rc=$?
+      (( rc <= 128 )) && break
+    done
+    active_pactl_pid=
+  fi
+}
+
+handle_signal() {
+  trap ':' INT TERM HUP
+  in_cleanup=true
+  reap_active_pactl
+  exit 143
+}
+
 cleanup_transition() {
   local status=$?
   # Teardown can arrive after a failed switch has already started restoring
   # audio. Catch cancellation here so timeout and pactl keep their defaults.
   trap ':' INT TERM HUP
   trap - EXIT
+  in_cleanup=true
+  reap_active_pactl
   # The backend may have died and closed stderr. Finish restoring streams even
   # if writing a rollback diagnostic hits a broken pipe.
   trap '' PIPE
@@ -574,6 +636,7 @@ cleanup_transition() {
   exit "$status"
 }
 trap cleanup_transition EXIT
+trap handle_signal INT TERM HUP
 
 while IFS=$'\t' read -r sink_index sink_muted; do
   [[ $sink_muted == false ]] || continue
@@ -742,7 +805,10 @@ for (( attempt = 0; attempt < 40; attempt++ )); do
     stable_ready_ticks=0
   fi
   (( $(date +%s%3N) >= wait_deadline )) && break
-  sleep 0.05
+  sleep 0.05 7>&- 8>&- &
+  active_pactl_pid=$!
+  wait "$active_pactl_pid" || true
+  active_pactl_pid=
 done
 
 if [[ -z $transition_error && $reported_profile != "$profile" ]]; then
@@ -792,4 +858,4 @@ if ! confirm_live_card_profile "$profile"; then
   exit 1
 fi
 transition_complete=true
-trap - EXIT
+trap - INT TERM HUP EXIT

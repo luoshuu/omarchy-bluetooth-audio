@@ -78,7 +78,7 @@ omarchy plugin remove ssupt.bluetooth-audio
 ```
 
 Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, `flock`,
-`setsid`, and `python3`, which are part of a standard Omarchy installation. A prebuilt x86_64
+`setsid`, `rfkill`, `stdbuf`, and `python3`, which are part of a standard Omarchy installation. A prebuilt x86_64
 Linux command service ships with the plugin.
 
 ## Service architecture

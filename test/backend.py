@@ -287,7 +287,7 @@ printf 'profile-end\\n' >> "$BT_SHUTDOWN_LOG"
             send(replacement, 2, "health")
             health = receive(replacement)
             assert health["id"] == "2" and health["result"]["status"] == "ok", health
-            assert rollback_log.read_text().splitlines() == ["profile-start", "rollback-start"]
+            assert rollback_log.read_text().splitlines() == ["profile-start", "rollback-start"], rollback_log.read_text()
             rollback_release.touch()
             assert receive(replacement)["result"]["outcome"] == "applied"
             replacement.stdin.close()
@@ -341,5 +341,83 @@ printf 'profile-end\\n' >> "$BT_SHUTDOWN_LOG"
                 assert blocked.wait(timeout=5) == 0
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+    # Bidi control characters must be rejected in device names and audio profile IDs.
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=environment) as process:
+        send(process, 1, "device.property", property="name",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="Headset\u202e")
+        assert receive(process)["error"]["code"] == "invalid_params"
+        send(process, 2, "profile.set", address="00:11:22:33:44:55", profile="a2dp\u2066")
+        assert receive(process)["error"]["code"] == "invalid_params"
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # Signal-killed or output-overflowed mutations must report outcome=unknown, not rejected.
+    prop_script.write_text("#!/bin/sh\nkill -KILL $$\n")
+    prop_script.chmod(0o755)
+    profile_script.write_text("#!/bin/sh\nhead -c 300000 /dev/zero\n")
+    profile_script.chmod(0o755)
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=environment) as process:
+        send(process, 1, "device.property", property="trusted",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="true")
+        sig_reply = receive(process)
+        assert sig_reply["error"]["outcome"] == "unknown", sig_reply
+        send(process, 2, "profile.set", address="00:11:22:33:44:55", profile="headset")
+        big_reply = receive(process)
+        assert big_reply["error"]["code"] == "too_large", big_reply
+        assert big_reply["error"]["outcome"] == "unknown", big_reply
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # Unqualified device.cancel must advance to the next uncancelled job for the same device.
+    action_script.write_text('''#!/bin/bash
+printf 'start:%s\\n' "$1" >> "$BT_MULTI_CANCEL_LOG"
+child=
+trap 'if [[ -n $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 130' TERM INT
+sleep 10 &
+child=$!
+wait "$child"
+''')
+    action_script.chmod(0o755)
+    multi_log = root / "multi-cancel.log"
+    multi_env = dict(environment, BT_MULTI_CANCEL_LOG=str(multi_log))
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=multi_env) as process:
+        send(process, "first", "device.action", action="connect", address="00:11:22:33:44:55")
+        deadline = time.monotonic() + 3
+        while not multi_log.exists() or "start:connect" not in multi_log.read_text():
+            assert time.monotonic() < deadline, "first action did not start"
+            time.sleep(.01)
+        send(process, "second", "device.action", action="pair", address="00:11:22:33:44:55")
+        send(process, "c1", "device.cancel", address="00:11:22:33:44:55")
+        send(process, "c2", "device.cancel", address="00:11:22:33:44:55")
+        replies = {r["id"]: r for r in (receive(process), receive(process), receive(process), receive(process))}
+        assert replies["first"]["error"]["code"] == "cancelled", replies
+        assert replies["second"]["error"]["code"] == "cancelled", replies
+        assert "start:pair" not in multi_log.read_text(), multi_log.read_text()
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # /tmp fallback must create a 0700 per-user directory instead of a bare file in /tmp.
+    prop_script.write_text("#!/bin/sh\nexit 0\n")
+    prop_script.chmod(0o755)
+    tmp_env = {k: v for k, v in environment.items()
+               if k not in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HOME")}
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=tmp_env) as process:
+        send(process, 1, "device.property", property="trusted",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="true")
+        assert receive(process)["result"]["outcome"] == "applied"
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+    private_tmp = Path(f"/tmp/omarchy-bluetooth-{os.geteuid()}")
+    assert private_tmp.is_dir() and not private_tmp.is_symlink()
+    assert (private_tmp.stat().st_mode & 0o077) == 0
 
 print("PASS: Rust command service protocol, bounds, and serialization")

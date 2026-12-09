@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ struct Request {
     params: Value,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -72,8 +72,39 @@ fn is_writable_dir(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-fn service_lock_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+fn ensure_private_tmp_dir(uid: u32) -> Result<PathBuf, Failure> {
+    let dir = PathBuf::from(format!("/tmp/omarchy-bluetooth-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(Failure::rejected(
+                "unavailable",
+                format!("Could not create Bluetooth lock directory: {error}"),
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|error| {
+        Failure::rejected(
+            "unavailable",
+            format!("Could not inspect Bluetooth lock directory: {error}"),
+        )
+    })?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err(Failure::rejected(
+            "unavailable",
+            "Bluetooth lock directory has unsafe ownership or permissions",
+        ));
+    }
+    Ok(dir)
+}
+
+fn service_lock_path(uid: u32) -> Result<PathBuf, Failure> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| is_writable_dir(path))
@@ -88,10 +119,11 @@ fn service_lock_path() -> PathBuf {
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(".cache"))
                 .filter(|path| is_writable_dir(path))
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let uid = unsafe { libc::geteuid() };
-    dir.join(format!("omarchy-bluetooth-service-{uid}.lock"))
+        }) {
+        Some(dir) => dir,
+        None => ensure_private_tmp_dir(uid)?,
+    };
+    Ok(dir.join(format!("omarchy-bluetooth-service-{uid}.lock")))
 }
 
 async fn acquire_mutation_lock(
@@ -118,12 +150,14 @@ async fn acquire_mutation_lock(
             "Queued Bluetooth command was cancelled",
         ));
     }
-    let path = service_lock_path();
+    let uid = unsafe { libc::geteuid() };
+    let path = service_lock_path(uid)?;
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|error| {
             Failure::rejected(
@@ -131,6 +165,18 @@ async fn acquire_mutation_lock(
                 format!("Could not open Bluetooth service lock: {error}"),
             )
         })?;
+    let meta = file.metadata().map_err(|error| {
+        Failure::rejected(
+            "unavailable",
+            format!("Could not inspect Bluetooth service lock: {error}"),
+        )
+    })?;
+    if !meta.is_file() || meta.uid() != uid {
+        return Err(Failure::rejected(
+            "unavailable",
+            "Bluetooth service lock has unsafe ownership or file type",
+        ));
+    }
     let started = Instant::now();
     loop {
         let notified = service.cancel_notify.notified();
@@ -235,8 +281,16 @@ fn address(value: &str) -> bool {
         })
 }
 
+fn is_disallowed_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn identifier(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
+    !value.is_empty() && value.len() <= 160 && !value.chars().any(is_disallowed_text_char)
 }
 
 fn valid_device_path(value: &str) -> bool {
@@ -372,6 +426,7 @@ impl Service {
                 }
             }
         }
+        let is_mutation = lock.is_some();
         let stdout = child.stdout.take().expect("piped helper stdout");
         let stderr = child.stderr.take().expect("piped helper stderr");
         let mut output = Vec::new();
@@ -379,7 +434,9 @@ impl Service {
         let mut wait = Box::pin(async {
             // Drop each pipe handle as soon as the cap is reached so a noisy
             // child gets EPIPE immediately instead of blocking on write until
-            // the deadline expires.
+            // the deadline expires. Drain both pipes before reaping child.wait()
+            // so `pid` remains pinned (at worst as a zombie) until all signaling
+            // windows have closed and can never be reused prematurely.
             let out_fut = async {
                 let mut limited = stdout.take((MAX_OUTPUT + 1) as u64);
                 let result = limited.read_to_end(&mut output).await;
@@ -392,7 +449,8 @@ impl Service {
                 drop(limited);
                 result
             };
-            let (out, err, status) = tokio::join!(out_fut, err_fut, child.wait());
+            let (out, err) = tokio::join!(out_fut, err_fut);
+            let status = child.wait().await;
             out?;
             err?;
             status
@@ -448,10 +506,15 @@ impl Service {
         let status = result?
             .map_err(|error| Failure::unknown(format!("{name} outcome is unknown: {error}")))?;
         if output.len() > MAX_OUTPUT || errors.len() > MAX_FRAME {
-            return Err(Failure::rejected(
-                "too_large",
-                "Bluetooth helper output is too large",
-            ));
+            return Err(if is_mutation {
+                Failure {
+                    code: "too_large",
+                    message: "Bluetooth helper output is too large".to_owned(),
+                    outcome: "unknown",
+                }
+            } else {
+                Failure::rejected("too_large", "Bluetooth helper output is too large")
+            });
         }
         if !status.success() {
             let message = String::from_utf8_lossy(&errors).trim().to_owned();
@@ -492,13 +555,13 @@ impl Service {
                         outcome: "unknown",
                     });
                 }
-                if status.code().is_none() {
-                    return Err(Failure::unknown(if message.is_empty() {
-                        "Bluetooth operation outcome is unknown".to_owned()
-                    } else {
-                        message
-                    }));
-                }
+            }
+            if status.code().is_none() && (is_mutation || name == "bluetooth-device-action") {
+                return Err(Failure::unknown(if message.is_empty() {
+                    "Bluetooth operation outcome is unknown".to_owned()
+                } else {
+                    message
+                }));
             }
             return Err(Failure::rejected(
                 "failed",
@@ -599,7 +662,7 @@ impl Service {
                                 .as_deref()
                                 .is_some_and(|value| value.eq_ignore_ascii_case(device))
                     })
-                    .min_by_key(|(_, job)| job.admitted)
+                    .min_by_key(|(_, job)| (job.cancelled, job.admitted))
                     .map(|(id, _)| id.clone());
                 if let Some(target) = target {
                     let job = jobs.get_mut(&target).expect("selected job");
@@ -629,7 +692,7 @@ impl Service {
                     || !valid_device_path(path)
                     || (property == "name" && value.len() > 160)
                     || (property != "name" && value != "true" && value != "false")
-                    || value.chars().any(char::is_control)
+                    || value.chars().any(is_disallowed_text_char)
                 {
                     return Err(Failure::rejected(
                         "invalid_params",
@@ -968,6 +1031,30 @@ mod tests {
         assert!(address("00:11:22:aa:BB:cc"));
         assert!(!address("00:11:22:aa:BB:c-"));
         assert!(!address("00-11-22-aa-BB-cc"));
+    }
+
+    #[test]
+    fn identifier_rejects_control_and_bidi_chars() {
+        assert!(identifier("Headset-1 · Écouteurs"));
+        assert!(!identifier(""));
+        assert!(!identifier("unsafe\nprofile"));
+        assert!(!identifier("unsafe\u{202E}profile"));
+        assert!(!identifier("unsafe\u{200F}profile"));
+        assert!(!identifier("unsafe\u{2066}profile"));
+        assert!(!identifier("unsafe\u{2028}profile"));
+        assert!(is_disallowed_text_char('\u{202E}'));
+        assert!(!is_disallowed_text_char('é'));
+    }
+
+    #[test]
+    fn private_tmp_lock_dir_is_user_owned_0700() {
+        let uid = unsafe { libc::geteuid() };
+        let dir = ensure_private_tmp_dir(uid).expect("private tmp lock dir");
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o077, 0);
     }
     #[test]
     fn device_path_preserves_controller_and_matches_address() {

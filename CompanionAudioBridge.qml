@@ -6,6 +6,7 @@ Item {
   id: bridge
   property var status: ({})
   property bool checking: false
+  property bool destroying: false
   readonly property bool enabled: status.enabled === true
   readonly property bool disabled: status.enabled === false
   readonly property bool ready: status.ready === true
@@ -24,15 +25,29 @@ Item {
   }
 
   function run(args, callback) {
+    if (destroying) {
+      if (callback) callback(null, {
+        code: "bridge_failed", outcome: "rejected",
+        message: "Audio bridge is shutting down"
+      })
+      return null
+    }
     var child = command.createObject(bridge, {
       command: [script].concat(args), callback: callback
     })
     child.running = true
+    Qt.callLater(function() {
+      if (!child || child.running || child.exited || child.finished) return
+      child.exitCode = -1
+      child.exited = true
+      child.collected = true
+      child.finish()
+    })
     return child
   }
 
   function refresh() {
-    if (checking) return
+    if (checking || destroying) return
     checking = true
     run(["status"], function(result, failure) {
       bridge.status = failure ? ({}) : result
@@ -40,9 +55,11 @@ Item {
     })
   }
 
+  Component.onDestruction: destroying = true
+
   Timer {
-    interval: 5000
-    running: true
+    interval: bridge.disabled ? 30000 : 5000
+    running: !bridge.destroying
     repeat: true
     triggeredOnStart: true
     onTriggered: bridge.refresh()
@@ -58,33 +75,72 @@ Item {
     Process {
       id: process
       property var callback
+      property bool started: false
       property bool collected: false
       property bool exited: false
+      property bool finished: false
       property int exitCode: 0
 
       function finish() {
-        if (!collected || !exited) return
+        if (finished || !collected || !exited) return
+        finished = true
+        timeoutTimer.stop()
+        if (running) running = false
         var reply = null
         try {
           if (exitCode === 0) reply = JSON.parse(output.text)
         } catch (_error) {}
+        var didStart = started
+        var cb = callback
+        callback = null
         destroy()
-        if (!callback) return
+        if (!cb || bridge.destroying) return
         if (reply && (reply.error || reply.result)) {
-          callback(reply.result || null, reply.error || null)
+          cb(reply.result || null, reply.error || null)
           return
         }
-        callback(null, {
+        if (!didStart) {
+          cb(null, {
+            code: "not_ready", outcome: "rejected",
+            message: "Audio service is unavailable"
+          })
+          return
+        }
+        cb(null, {
           code: "bridge_failed", outcome: "unknown",
           message: "Audio service did not confirm the change"
         })
       }
+
+      property Timer timeoutTimer: Timer {
+        interval: 40000
+        running: process.running
+        onTriggered: {
+          process.exitCode = -1
+          process.exited = true
+          process.collected = true
+          process.finish()
+        }
+      }
+
+      onStarted: started = true
 
       stdout: StdioCollector {
         id: output
         onStreamFinished: {
           process.collected = true
           process.finish()
+        }
+      }
+      onRunningChanged: {
+        if (!running && !exited && !finished) {
+          Qt.callLater(function() {
+            if (!process || process.running || process.exited || process.finished) return
+            process.exitCode = -1
+            process.exited = true
+            process.collected = true
+            process.finish()
+          })
         }
       }
       onExited: function(code) {

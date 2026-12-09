@@ -34,6 +34,7 @@ Item {
 
   onDevicesChanged: policy.observeDevices(devices)
   Component.onCompleted: policy.initializeDevices(devices)
+  Component.onDestruction: fallbackProfile.stdinEnabled = false
 
   Instantiator {
     model: root.devices
