@@ -108,7 +108,7 @@ Item {
           id: backButton
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
-          text: Commons.I18n.rightToLeft ? "→" : "←"
+          text: LayoutMirroring.enabled ? "→" : "←"
           tooltipText: "Back to Bluetooth devices"
           foreground: details.textColor
           fontFamily: details.fontFamily
