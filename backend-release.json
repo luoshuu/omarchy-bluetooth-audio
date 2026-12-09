@@ -1,7 +1,7 @@
 {
   "protocolVersion": 1,
-  "sha256": "868a6b6e3d08b7aff8b37e414aae0938a699da9c87099e335ae6979742a4bb70",
-  "sourceId": "a548d0a1161993b98027e087c9639559645a00dde1fde8ba14bb9179f9b16fbc",
+  "sha256": "674d5b541b7b5a8b2c1d5225f20dc28227ce5d0917cb69d9283fed75ea481a5e",
+  "sourceId": "1e1e17b68295a2422a24ed4a7887404be9063586b817414cce7d8602e92a5725",
   "target": "x86_64-unknown-linux-gnu",
-  "version": "0.7.2"
+  "version": "0.7.3"
 }

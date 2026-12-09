@@ -1004,10 +1004,11 @@ done
 
 # Reject bidi control characters and names exceeding 160 UTF-8 bytes.
 : >"$bluetooth_property_log"
+bidi_name=$'Headset\xe2\x80\xae'
 if BLUETOOTH_PROPERTY_LOG="$bluetooth_property_log" \
   PATH="$TEST_DIR/mocks:$PATH" \
   "$ROOT/scripts/bluetooth-device-property" \
-    name /org/bluez/hci0/dev_00_11_22_33_44_55 $'Headset\u202e' \
+    name /org/bluez/hci0/dev_00_11_22_33_44_55 "$bidi_name" \
       > /dev/null 2>"$bluetooth_property_error"; then
   fail "Bluetooth device name with bidi control was accepted"
 fi
@@ -1016,7 +1017,7 @@ fi
   || fail "Bluetooth device bidi name validation"
 
 : >"$bluetooth_property_log"
-long_utf8_name=$(python3 -c 'print("耳" * 60)')
+long_utf8_name=$(python3 -c 'import sys; sys.stdout.buffer.write(("耳" * 60).encode("utf-8"))')
 if BLUETOOTH_PROPERTY_LOG="$bluetooth_property_log" \
   PATH="$TEST_DIR/mocks:$PATH" \
   "$ROOT/scripts/bluetooth-device-property" \
@@ -1857,7 +1858,7 @@ echo "PASS: unknown input state is preserved"
 jq -e '
   .schemaVersion == 1
   and .id == "ssupt.bluetooth-audio"
-  and .version == "0.7.2"
+  and .version == "0.7.3"
   and .author == "ssupt"
   and (.kinds | index("bar-widget") != null)
   and .entryPoints.barWidget == "Panel.qml"
