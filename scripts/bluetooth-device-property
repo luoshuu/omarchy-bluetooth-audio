@@ -20,7 +20,15 @@ fi
 
 case "$property" in
   name)
-    if [[ $value == *[$'\001'-$'\037'$'\177']* ]]; then
+    if (( ${#value} > 160 )); then
+      echo "Bluetooth device names must be 160 bytes or fewer." >&2
+      exit 1
+    fi
+    if [[ $value == *[$'\001'-$'\037'$'\177']* ]] || ! jq -ne --arg value "$value" '
+      $value
+      | test("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+      | not
+    ' >/dev/null; then
       echo "Bluetooth device names cannot contain control characters." >&2
       exit 1
     fi
@@ -53,17 +61,27 @@ if [[ $signature == b ]]; then
   esac
 fi
 
-runtime_dir=/tmp
+runtime_dir=
 for candidate in "${XDG_RUNTIME_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:+${HOME}/.cache}"; do
-  if [[ -n $candidate && -d $candidate && -w $candidate ]]; then
+  if [[ -n $candidate && -d $candidate && -w $candidate && -x $candidate ]]; then
     runtime_dir=$candidate
     break
   fi
 done
-bluetooth_lock="${runtime_dir}/omarchy-bluetooth-mutation-${UID}.lock"
+if [[ -z $runtime_dir ]]; then
+  runtime_dir="/tmp/omarchy-bluetooth-${EUID}"
+  mkdir -p -m 700 -- "$runtime_dir" 2>/dev/null || true
+  if [[ -L $runtime_dir || ! -d $runtime_dir || ! -O $runtime_dir || ! -w $runtime_dir || ! -x $runtime_dir ]] \
+      || ! chmod 700 -- "$runtime_dir" 2>/dev/null \
+      || [[ $(stat -Lc %a -- "$runtime_dir" 2>/dev/null) != 700 ]]; then
+    echo "Could not open the Bluetooth mutation lock." >&2
+    exit 1
+  fi
+fi
+bluetooth_lock="${runtime_dir}/omarchy-bluetooth-mutation-${EUID}.lock"
 old_umask=$(umask)
 umask 077
-if ! exec 9>>"$bluetooth_lock"; then
+if [[ -L $bluetooth_lock ]] || ! exec 9>>"$bluetooth_lock"; then
   umask "$old_umask"
   echo "Could not open the Bluetooth mutation lock." >&2
   exit 1
@@ -76,7 +94,7 @@ flock -w 5 9 || {
 
 output=
 status=0
-output=$(timeout --kill-after=2s 5s busctl set-property \
+output=$(timeout --kill-after=2s 5s busctl -- set-property \
   org.bluez "$device_path" org.bluez.Device1 \
   "$bluez_property" "$signature" "$wire_value" 2>&1 9>&-) || status=$?
 if (( status == 0 )); then

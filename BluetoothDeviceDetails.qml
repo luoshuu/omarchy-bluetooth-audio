@@ -11,6 +11,13 @@ Item {
 
   required property var controller
 
+  readonly property color textColor: controller && controller.bar
+    ? controller.bar.foreground : Commons.Color.popups.text
+  readonly property color urgentColor: controller && controller.bar
+    ? controller.bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: controller && controller.bar
+    ? controller.bar.fontFamily : Style.font.family
+
   implicitHeight: detailsColumn.implicitHeight
   readonly property bool editingName: nameField.activeFocus
   readonly property bool confirmSelected: forgetDialog.selectedIndex === 1
@@ -101,10 +108,10 @@ Item {
           id: backButton
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
-          text: "←"
+          text: LayoutMirroring.enabled ? "→" : "←"
           tooltipText: "Back to Bluetooth devices"
-          foreground: controller.bar.foreground
-          fontFamily: controller.bar.fontFamily
+          foreground: details.textColor
+          fontFamily: details.fontFamily
           fontSize: Style.font.heading
           horizontalPadding: Style.space(6)
           verticalPadding: Style.space(2)
@@ -125,8 +132,8 @@ Item {
           connected: controller.deviceDetailsRow
             ? controller.deviceDetailsRow.connected : false
           foreground: controller.deviceDetailsRow && controller.deviceDetailsRow.blocked
-            ? controller.bar.urgent : controller.bar.foreground
-          fontFamily: controller.bar.fontFamily
+            ? details.urgentColor : details.textColor
+          fontFamily: details.fontFamily
           iconSize: Style.font.display
         }
 
@@ -144,8 +151,8 @@ Item {
             text: controller.deviceDetailsRow
               ? (controller.deviceDisplayName(controller.deviceDetailsRow)
                 || "Bluetooth device") : "Device unavailable"
-            color: controller.bar.foreground
-            font.family: controller.bar.fontFamily
+            color: details.textColor
+            font.family: details.fontFamily
             font.pixelSize: Style.font.title
             font.bold: true
             elide: Text.ElideRight
@@ -160,8 +167,8 @@ Item {
               : (controller.deviceDetailsRow.paired
                 || controller.deviceDetailsRow.bonded) ? "PAIRED" : "AVAILABLE"
             color: controller.deviceDetailsRow && controller.deviceDetailsRow.blocked
-              ? controller.bar.urgent : Qt.darker(controller.bar.foreground, 1.4)
-            font.family: controller.bar.fontFamily
+              ? details.urgentColor : Qt.darker(details.textColor, 1.4)
+            font.family: details.fontFamily
             font.pixelSize: Style.font.caption
             font.bold: true
             font.letterSpacing: 1.0
@@ -170,15 +177,15 @@ Item {
         }
       }
 
-      PanelSeparator { foreground: controller.bar.foreground }
+      PanelSeparator { foreground: details.textColor }
 
       Text {
         textFormat: Text.PlainText
         visible: !controller.deviceDetailsRow
         width: parent.width
         text: "This Bluetooth device disappeared. It may be out of range or no longer remembered."
-        color: Qt.darker(controller.bar.foreground, 1.4)
-        font.family: controller.bar.fontFamily
+        color: Qt.darker(details.textColor, 1.4)
+        font.family: details.fontFamily
         font.pixelSize: Style.font.body
         wrapMode: Text.WordWrap
       }
@@ -190,20 +197,21 @@ Item {
 
         PanelSectionHeader {
           text: "DEVICE NAME"
-          foreground: controller.bar.foreground
-          fontFamily: controller.bar.fontFamily
+          foreground: details.textColor
+          fontFamily: details.fontFamily
         }
 
         TextField {
           id: nameField
           width: parent.width
+          maximumLength: 160
           enabled: !!controller.deviceDetailsRow && !controller.deviceDetailsControlsBusy
           opacity: enabled ? 1 : 0.55
           placeholderText: controller.deviceDetailsRow
             ? String(controller.deviceDetailsRow.deviceName || "Device name") : "Device name"
-          foreground: controller.bar.foreground
+          foreground: details.textColor
           accent: Commons.Color.accent
-          font.family: controller.bar.fontFamily
+          font.family: details.fontFamily
           font.pixelSize: Style.font.body
           hasCursor: !activeFocus && controller.deviceDetailsOpen
             && !controller.forgetConfirmationOpen
@@ -226,8 +234,8 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           text: "Press Enter to rename. Leave empty to restore the device's original name."
-          color: Qt.darker(controller.bar.foreground, 1.5)
-          font.family: controller.bar.fontFamily
+          color: Qt.darker(details.textColor, 1.5)
+          font.family: details.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.WordWrap
         }
@@ -240,8 +248,8 @@ Item {
 
         PanelSectionHeader {
           text: "AUDIO ON CONNECT"
-          foreground: controller.bar.foreground
-          fontFamily: controller.bar.fontFamily
+          foreground: details.textColor
+          fontFamily: details.fontFamily
         }
 
         Row {
@@ -257,9 +265,9 @@ Item {
             fontSize: Style.font.caption
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(2)
-            foreground: controller.bar.foreground
+            foreground: details.textColor
             accent: Commons.Color.accent
-            fontFamily: controller.bar.fontFamily
+            fontFamily: details.fontFamily
             enabled: !!controller.deviceDetailsRow && !controller.deviceDetailsControlsBusy
             opacity: enabled ? 1 : 0.55
             hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
@@ -279,9 +287,9 @@ Item {
             fontSize: Style.font.caption
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(2)
-            foreground: controller.bar.foreground
+            foreground: details.textColor
             accent: Commons.Color.accent
-            fontFamily: controller.bar.fontFamily
+            fontFamily: details.fontFamily
             enabled: !!controller.deviceDetailsRow && !controller.deviceDetailsControlsBusy
             opacity: enabled ? 1 : 0.55
             hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
@@ -301,9 +309,9 @@ Item {
             fontSize: Style.font.caption
             horizontalPadding: Style.space(6)
             verticalPadding: Style.space(2)
-            foreground: controller.bar.foreground
+            foreground: details.textColor
             accent: Commons.Color.accent
-            fontFamily: controller.bar.fontFamily
+            fontFamily: details.fontFamily
             enabled: !!controller.deviceDetailsRow && !controller.deviceDetailsControlsBusy
             opacity: enabled ? 1 : 0.55
             hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
@@ -321,8 +329,8 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           text: controller.connectPolicyHint
-          color: Qt.darker(controller.bar.foreground, 1.5)
-          font.family: controller.bar.fontFamily
+          color: Qt.darker(details.textColor, 1.5)
+          font.family: details.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.WordWrap
         }
@@ -337,9 +345,9 @@ Item {
         checked: !!controller.deviceDetailsRow && controller.deviceDetailsRow.trusted
         enabled: !controller.deviceDetailsControlsBusy
         opacity: enabled ? 1 : 0.55
-        foreground: controller.bar.foreground
+        foreground: details.textColor
         accent: Commons.Color.accent
-        fontFamily: controller.bar.fontFamily
+        fontFamily: details.fontFamily
         hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
           && controller.deviceDetailsIndex === controller.detailsTrustedIndex
         onHovered: function(on) { if (on)
@@ -360,9 +368,9 @@ Item {
         checked: !!controller.deviceDetailsRow && controller.deviceDetailsRow.blocked
         enabled: !controller.deviceDetailsControlsBusy
         opacity: enabled ? 1 : 0.55
-        foreground: controller.bar.foreground
+        foreground: details.textColor
         accent: Commons.Color.accent
-        fontFamily: controller.bar.fontFamily
+        fontFamily: details.fontFamily
         hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
           && controller.deviceDetailsIndex === controller.detailsBlockedIndex
         onHovered: function(on) { if (on)
@@ -383,9 +391,9 @@ Item {
         checked: !!controller.deviceDetailsRow && controller.deviceDetailsRow.wakeAllowed
         enabled: !controller.deviceDetailsControlsBusy
         opacity: enabled ? 1 : 0.55
-        foreground: controller.bar.foreground
+        foreground: details.textColor
         accent: Commons.Color.accent
-        fontFamily: controller.bar.fontFamily
+        fontFamily: details.fontFamily
         hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
           && controller.deviceDetailsIndex === controller.detailsWakeIndex
         onHovered: function(on) { if (on)
@@ -404,8 +412,8 @@ Item {
 
         PanelSectionHeader {
           text: "MAC ADDRESS"
-          foreground: controller.bar.foreground
-          fontFamily: controller.bar.fontFamily
+          foreground: details.textColor
+          fontFamily: details.fontFamily
         }
 
         Text {
@@ -413,8 +421,8 @@ Item {
           width: parent.width
           text: controller.deviceDetailsRow
             ? String(controller.deviceDetailsRow.address || "—") : "—"
-          color: controller.bar.foreground
-          font.family: controller.bar.fontFamily
+          color: details.textColor
+          font.family: details.fontFamily
           font.pixelSize: Style.font.body
           font.letterSpacing: 0.8
           elide: Text.ElideRight
@@ -426,8 +434,8 @@ Item {
         visible: controller.deviceDetailsControlsBusy
         width: parent.width
         text: controller.deviceDetailsBusyText
-        color: Qt.darker(controller.bar.foreground, 1.4)
-        font.family: controller.bar.fontFamily
+        color: Qt.darker(details.textColor, 1.4)
+        font.family: details.fontFamily
         font.pixelSize: Style.font.bodySmall
       }
 
@@ -436,8 +444,8 @@ Item {
         visible: controller.devicePropertyError !== ""
         width: parent.width
         text: controller.devicePropertyError
-        color: controller.bar.urgent
-        font.family: controller.bar.fontFamily
+        color: details.urgentColor
+        font.family: details.fontFamily
         font.pixelSize: Style.font.bodySmall
         wrapMode: Text.WordWrap
       }
@@ -452,9 +460,9 @@ Item {
         bordered: true
         enabled: !controller.deviceDetailsControlsBusy && !controller.deviceActionBusy
         opacity: enabled ? 1 : 0.55
-        foreground: controller.bar.urgent
-        accent: controller.bar.urgent
-        fontFamily: controller.bar.fontFamily
+        foreground: details.urgentColor
+        accent: details.urgentColor
+        fontFamily: details.fontFamily
         hasCursor: controller.deviceDetailsOpen && !controller.forgetConfirmationOpen
           && controller.deviceDetailsIndex === controller.detailsForgetIndex
         onHovered: function(on) { if (on)
@@ -476,7 +484,7 @@ Item {
     cancelText: "Cancel"
     confirmText: "Forget"
     background: Commons.Color.popups.background
-    foreground: controller.bar.foreground
+    foreground: details.textColor
     onCanceled: controller.cancelForgetConfirmation()
     onConfirmed: controller.confirmForgetDevice()
   }

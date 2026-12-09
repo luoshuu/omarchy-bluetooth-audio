@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ struct Request {
     params: Value,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -60,7 +60,7 @@ struct Service {
     shutdown: watch::Receiver<bool>,
 }
 
-struct ServiceLock(#[allow(dead_code)] File);
+struct ServiceLock(File);
 
 fn is_writable_dir(path: &Path) -> bool {
     if !path.is_dir() {
@@ -72,8 +72,39 @@ fn is_writable_dir(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-fn service_lock_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+fn ensure_private_tmp_dir(uid: u32) -> Result<PathBuf, Failure> {
+    let dir = PathBuf::from(format!("/tmp/omarchy-bluetooth-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(Failure::rejected(
+                "unavailable",
+                format!("Could not create Bluetooth lock directory: {error}"),
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|error| {
+        Failure::rejected(
+            "unavailable",
+            format!("Could not inspect Bluetooth lock directory: {error}"),
+        )
+    })?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err(Failure::rejected(
+            "unavailable",
+            "Bluetooth lock directory has unsafe ownership or permissions",
+        ));
+    }
+    Ok(dir)
+}
+
+fn service_lock_path(uid: u32) -> Result<PathBuf, Failure> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| is_writable_dir(path))
@@ -88,10 +119,11 @@ fn service_lock_path() -> PathBuf {
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(".cache"))
                 .filter(|path| is_writable_dir(path))
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let uid = unsafe { libc::geteuid() };
-    dir.join(format!("omarchy-bluetooth-service-{uid}.lock"))
+        }) {
+        Some(dir) => dir,
+        None => ensure_private_tmp_dir(uid)?,
+    };
+    Ok(dir.join(format!("omarchy-bluetooth-service-{uid}.lock")))
 }
 
 async fn acquire_mutation_lock(
@@ -118,12 +150,14 @@ async fn acquire_mutation_lock(
             "Queued Bluetooth command was cancelled",
         ));
     }
-    let path = service_lock_path();
+    let uid = unsafe { libc::geteuid() };
+    let path = service_lock_path(uid)?;
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|error| {
             Failure::rejected(
@@ -131,6 +165,18 @@ async fn acquire_mutation_lock(
                 format!("Could not open Bluetooth service lock: {error}"),
             )
         })?;
+    let meta = file.metadata().map_err(|error| {
+        Failure::rejected(
+            "unavailable",
+            format!("Could not inspect Bluetooth service lock: {error}"),
+        )
+    })?;
+    if !meta.is_file() || meta.uid() != uid {
+        return Err(Failure::rejected(
+            "unavailable",
+            "Bluetooth service lock has unsafe ownership or file type",
+        ));
+    }
     let started = Instant::now();
     loop {
         let notified = service.cancel_notify.notified();
@@ -235,8 +281,16 @@ fn address(value: &str) -> bool {
         })
 }
 
+fn is_disallowed_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn identifier(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
+    !value.is_empty() && value.len() <= 160 && !value.chars().any(is_disallowed_text_char)
 }
 
 fn valid_device_path(value: &str) -> bool {
@@ -302,6 +356,7 @@ impl Service {
         args: &[&str],
         deadline: Duration,
         action: Option<(&str, &str)>,
+        lock: Option<&ServiceLock>,
     ) -> Result<Value, Failure> {
         let mut shutdown = self.shutdown.clone();
         if *shutdown.borrow() {
@@ -312,16 +367,27 @@ impl Service {
         }
         let path = self.scripts.join(name);
         let parent_pid = unsafe { libc::getpid() };
+        let lock_fd = lock.map(|lock| lock.0.as_raw_fd());
+        // Audio rollback owns the inherited mutation lock until its final
+        // restore command. It can finish safely after this service exits.
+        let audio_profile = name == "bluetooth-audio-profile-set";
         let mut command = Command::new(&path);
         command
             .args(args)
             .process_group(0)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(!audio_profile);
         #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(move || {
+                if let Some(fd) = lock_fd {
+                    // The duplicate keeps the same flock held through helper
+                    // cleanup if the worker dies. Leave 7–9 to the scripts.
+                    if libc::fcntl(fd, libc::F_DUPFD, 10) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 // Ensure helpers receive SIGTERM for BlueZ/audio cleanup even if
                 // the service is abruptly SIGKILLed during shell Process teardown.
                 if libc::prctl(
@@ -360,6 +426,7 @@ impl Service {
                 }
             }
         }
+        let is_mutation = lock.is_some();
         let stdout = child.stdout.take().expect("piped helper stdout");
         let stderr = child.stderr.take().expect("piped helper stderr");
         let mut output = Vec::new();
@@ -367,7 +434,9 @@ impl Service {
         let mut wait = Box::pin(async {
             // Drop each pipe handle as soon as the cap is reached so a noisy
             // child gets EPIPE immediately instead of blocking on write until
-            // the deadline expires.
+            // the deadline expires. Drain both pipes before reaping child.wait()
+            // so `pid` remains pinned (at worst as a zombie) until all signaling
+            // windows have closed and can never be reused prematurely.
             let out_fut = async {
                 let mut limited = stdout.take((MAX_OUTPUT + 1) as u64);
                 let result = limited.read_to_end(&mut output).await;
@@ -380,7 +449,8 @@ impl Service {
                 drop(limited);
                 result
             };
-            let (out, err, status) = tokio::join!(out_fut, err_fut, child.wait());
+            let (out, err) = tokio::join!(out_fut, err_fut);
+            let status = child.wait().await;
             out?;
             err?;
             status
@@ -399,68 +469,52 @@ impl Service {
         };
         let timed_out = matches!(outcome, WaitOutcome::TimedOut);
         let result = match outcome {
-            WaitOutcome::Completed(result) => result,
-            WaitOutcome::TimedOut => {
-                // Give the shell helper time to run its cleanup and profile
-                // rollback traps. An abrupt kill can leave endpoints muted.
+            WaitOutcome::Completed(result) => Ok(result),
+            WaitOutcome::TimedOut | WaitOutcome::Shutdown => {
                 unsafe {
                     libc::kill(pid as i32, libc::SIGTERM);
                 }
-                match tokio::time::timeout(Duration::from_secs(8), &mut wait).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGKILL);
-                            libc::kill(pid as i32, libc::SIGKILL);
-                        }
-                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
-                        if action.is_some() {
-                            *self.active_action.lock().await = None;
-                        }
-                        return Err(Failure {
-                            code: "timeout",
-                            message: format!("{name} timed out"),
-                            outcome: "unknown",
-                        });
-                    }
-                }
-            }
-            WaitOutcome::Shutdown => {
-                // Terminate and reap the helper with time for its cleanup trap
-                // before exiting so a restarted service cannot race it.
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-                if tokio::time::timeout(Duration::from_secs(6), &mut wait)
-                    .await
-                    .is_err()
-                {
+
+                let grace = Duration::from_secs(if timed_out { 8 } else { 6 });
+                let cleanup = tokio::time::timeout(grace, &mut wait).await;
+                if cleanup.is_err() && !audio_profile {
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);
                         libc::kill(pid as i32, libc::SIGKILL);
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
                 }
-                if action.is_some() {
-                    *self.active_action.lock().await = None;
+
+                if timed_out {
+                    cleanup.map_err(|_| Failure {
+                        code: "timeout",
+                        message: format!("{name} timed out"),
+                        outcome: "unknown",
+                    })
+                } else {
+                    Err(Failure::rejected(
+                        "cancelled",
+                        "Bluetooth service is shutting down",
+                    ))
                 }
-                return Err(Failure::rejected(
-                    "cancelled",
-                    "Bluetooth service is shutting down",
-                ));
             }
         };
         if action.is_some() {
             *self.active_action.lock().await = None;
         }
         drop(wait);
-        let status = result
+        let status = result?
             .map_err(|error| Failure::unknown(format!("{name} outcome is unknown: {error}")))?;
         if output.len() > MAX_OUTPUT || errors.len() > MAX_FRAME {
-            return Err(Failure::rejected(
-                "too_large",
-                "Bluetooth helper output is too large",
-            ));
+            return Err(if is_mutation {
+                Failure {
+                    code: "too_large",
+                    message: "Bluetooth helper output is too large".to_owned(),
+                    outcome: "unknown",
+                }
+            } else {
+                Failure::rejected("too_large", "Bluetooth helper output is too large")
+            });
         }
         if !status.success() {
             let message = String::from_utf8_lossy(&errors).trim().to_owned();
@@ -475,7 +529,7 @@ impl Service {
                     outcome: "unknown",
                 });
             }
-            if status.code() == Some(2) && name == "bluetooth-audio-profile-set" {
+            if status.code() == Some(2) && audio_profile {
                 return Ok(json!({"outcome":"persistence_failed", "message":message}));
             }
             if name == "bluetooth-device-action" {
@@ -501,13 +555,13 @@ impl Service {
                         outcome: "unknown",
                     });
                 }
-                if status.code().is_none() {
-                    return Err(Failure::unknown(if message.is_empty() {
-                        "Bluetooth operation outcome is unknown".to_owned()
-                    } else {
-                        message
-                    }));
-                }
+            }
+            if status.code().is_none() && (is_mutation || name == "bluetooth-device-action") {
+                return Err(Failure::unknown(if message.is_empty() {
+                    "Bluetooth operation outcome is unknown".to_owned()
+                } else {
+                    message
+                }));
             }
             return Err(Failure::rejected(
                 "failed",
@@ -529,8 +583,10 @@ impl Service {
     async fn handle(
         &self,
         request: &Request,
-        remaining: Option<Duration>,
+        mutation: Option<(Duration, &ServiceLock)>,
     ) -> Result<Value, Failure> {
+        let remaining = mutation.map(|(remaining, _)| remaining);
+        let lock = mutation.map(|(_, lock)| lock);
         match request.method.as_str() {
             "hello" => Ok(
                 json!({"name":"omarchy-bluetooth-service", "protocolVersion":1,
@@ -542,6 +598,7 @@ impl Service {
                     "bluetooth-audio-profiles",
                     &[],
                     Duration::from_secs(5),
+                    None,
                     None,
                 )
                 .await
@@ -573,6 +630,7 @@ impl Service {
                     &[action, device, path],
                     remaining.unwrap_or(Duration::from_secs(50)),
                     Some((&request.id, device)),
+                    lock,
                 )
                 .await
             }
@@ -604,7 +662,7 @@ impl Service {
                                 .as_deref()
                                 .is_some_and(|value| value.eq_ignore_ascii_case(device))
                     })
-                    .min_by_key(|(_, job)| job.admitted)
+                    .min_by_key(|(_, job)| (job.cancelled, job.admitted))
                     .map(|(id, _)| id.clone());
                 if let Some(target) = target {
                     let job = jobs.get_mut(&target).expect("selected job");
@@ -634,7 +692,7 @@ impl Service {
                     || !valid_device_path(path)
                     || (property == "name" && value.len() > 160)
                     || (property != "name" && value != "true" && value != "false")
-                    || value.chars().any(char::is_control)
+                    || value.chars().any(is_disallowed_text_char)
                 {
                     return Err(Failure::rejected(
                         "invalid_params",
@@ -646,6 +704,7 @@ impl Service {
                     &[property, path, value],
                     remaining.unwrap_or(Duration::from_secs(8)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -663,6 +722,7 @@ impl Service {
                     &[device, profile],
                     remaining.unwrap_or(Duration::from_secs(40)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -680,6 +740,7 @@ impl Service {
                     &["set-policy", device, policy],
                     remaining.unwrap_or(Duration::from_secs(8)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -770,7 +831,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match acquire_mutation_lock(&worker_service, &request.id, remaining, &mut shutdown)
                     .await
                 {
-                    Ok(_lock) => {
+                    Ok(lock) => {
                         let left = {
                             let mut jobs = worker_service.jobs.lock().await;
                             jobs.get_mut(&request.id).and_then(|job| {
@@ -788,7 +849,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             })
                         };
                         if let Some(left) = left {
-                            worker_service.handle(&request, Some(left)).await
+                            worker_service.handle(&request, Some((left, &lock))).await
                         } else {
                             let jobs = worker_service.jobs.lock().await;
                             if jobs.get(&request.id).is_some_and(|job| job.cancelled) {
@@ -944,9 +1005,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(tx);
     if *service.shutdown.borrow() {
         let _ = tokio::time::timeout(Duration::from_millis(250), writer).await;
-        // All helpers are reaped and locks released. Exit directly so Tokio's
-        // blocking stdin thread cannot hold the process open if the parent has
-        // not closed stdin yet.
+        // Any remaining audio cleanup holds the inherited mutation lock.
+        // Exit directly because Tokio's blocking stdin thread may still be
+        // waiting for the parent to close stdin.
         std::process::exit(0);
     }
     tokio::select! {
@@ -970,6 +1031,30 @@ mod tests {
         assert!(address("00:11:22:aa:BB:cc"));
         assert!(!address("00:11:22:aa:BB:c-"));
         assert!(!address("00-11-22-aa-BB-cc"));
+    }
+
+    #[test]
+    fn identifier_rejects_control_and_bidi_chars() {
+        assert!(identifier("Headset-1 · Écouteurs"));
+        assert!(!identifier(""));
+        assert!(!identifier("unsafe\nprofile"));
+        assert!(!identifier("unsafe\u{202E}profile"));
+        assert!(!identifier("unsafe\u{200F}profile"));
+        assert!(!identifier("unsafe\u{2066}profile"));
+        assert!(!identifier("unsafe\u{2028}profile"));
+        assert!(is_disallowed_text_char('\u{202E}'));
+        assert!(!is_disallowed_text_char('é'));
+    }
+
+    #[test]
+    fn private_tmp_lock_dir_is_user_owned_0700() {
+        let uid = unsafe { libc::geteuid() };
+        let dir = ensure_private_tmp_dir(uid).expect("private tmp lock dir");
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o077, 0);
     }
     #[test]
     fn device_path_preserves_controller_and_matches_address() {
@@ -1008,7 +1093,24 @@ mod tests {
         );
         write_script(
             "bluetooth-audio-profile-set",
-            "#!/bin/bash\nchild=\ntrap 'if [[ -n $child ]]; then kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; fi; exit 130' TERM\nsleep 10 &\nchild=$!\nwait \"$child\"\n",
+            r#"#!/bin/bash
+cleanup() {
+    kill "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+    for ((attempt = 0; attempt < 250; attempt++)); do
+        if [[ -f $1 ]]; then
+            touch "$2"
+            exit 130
+        fi
+        sleep .05
+    done
+    exit 1
+}
+trap 'cleanup "$@"' TERM
+sleep 10 &
+child=$!
+wait "$child"
+"#,
         );
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let service = Service {
@@ -1024,23 +1126,40 @@ mod tests {
                 &["connect", "00:11:22:33:44:55", ""],
                 Duration::from_millis(120),
                 None,
+                None,
             )
             .await
             .unwrap_err();
         assert_eq!(action_err.code, "timeout");
         assert_eq!(action_err.outcome, "unknown");
 
+        let release_cleanup = dir.join("release-cleanup");
+        let cleanup_done = dir.join("cleanup-done");
         let profile_err = service
             .script(
                 "bluetooth-audio-profile-set",
-                &["00:11:22:33:44:55", "headset"],
+                &[
+                    release_cleanup.to_str().unwrap(),
+                    cleanup_done.to_str().unwrap(),
+                ],
                 Duration::from_millis(120),
+                None,
                 None,
             )
             .await
             .unwrap_err();
         assert_eq!(profile_err.code, "timeout");
         assert_eq!(profile_err.outcome, "unknown");
+
+        assert!(!cleanup_done.exists());
+        std::fs::write(&release_cleanup, "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cleanup_done.exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("audio cleanup stopped when the service reported timeout");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

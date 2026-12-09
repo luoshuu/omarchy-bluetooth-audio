@@ -229,6 +229,75 @@ printf 'end:%s\\n' "$1" >> "$BT_SHUTDOWN_LOG"
         time.sleep(.02)
     assert "end:connect" not in kill_log.read_text().splitlines(), kill_log.read_text()
 
+    # A new backend must wait for a different operation's rollback even when
+    # only the old helper and its children are alive to hold the service lock.
+    profile_script = root / "scripts/bluetooth-audio-profile-set"
+    profile_script.write_text('''#!/bin/bash
+exec 7>/dev/null 8>/dev/null 9>/dev/null
+child=
+rollback() {
+  if [[ -n $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+  printf 'rollback-start\\n' >> "$BT_SHUTDOWN_LOG"
+  for (( attempt = 0; attempt < 150; attempt++ )); do
+    [[ ! -f $BT_ROLLBACK_RELEASE ]] || break
+    sleep .02
+  done
+  printf 'rollback-end\\n' >> "$BT_SHUTDOWN_LOG"
+  exit 130
+}
+trap rollback TERM
+sleep 10 &
+child=$!
+printf 'profile-start\\n' >> "$BT_SHUTDOWN_LOG"
+wait "$child"
+printf 'profile-end\\n' >> "$BT_SHUTDOWN_LOG"
+''')
+    profile_script.chmod(0o755)
+    rollback_log = root / "profile-rollback.log"
+    rollback_release = root / "rollback-release"
+    rollback_env = dict(environment, BT_SHUTDOWN_LOG=str(rollback_log),
+                        BT_ROLLBACK_RELEASE=str(rollback_release))
+    lock_file = root / f"omarchy-bluetooth-service-{os.geteuid()}.lock"
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=rollback_env) as killed_profile_backend:
+        send(killed_profile_backend, 1, "profile.set", address="00:11:22:33:44:55", profile="headset")
+        deadline = time.monotonic() + 3
+        while not rollback_log.exists() or "profile-start" not in rollback_log.read_text():
+            assert time.monotonic() < deadline, "profile helper did not start before SIGKILL"
+            time.sleep(.01)
+        killed_profile_backend.kill()
+        killed_profile_backend.wait(timeout=5)
+    try:
+        deadline = time.monotonic() + 3
+        while "rollback-start" not in rollback_log.read_text():
+            assert time.monotonic() < deadline, "profile helper missed parent-death cleanup"
+            time.sleep(.01)
+        with lock_file.open("a+") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("service lock was released with a profile rollback in progress")
+        with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=rollback_env) as replacement:
+            send(replacement, 1, "device.action", action="disconnect", address="00:11:22:33:44:55")
+            send(replacement, 2, "health")
+            health = receive(replacement)
+            assert health["id"] == "2" and health["result"]["status"] == "ok", health
+            assert rollback_log.read_text().splitlines() == ["profile-start", "rollback-start"], rollback_log.read_text()
+            rollback_release.touch()
+            assert receive(replacement)["result"]["outcome"] == "applied"
+            replacement.stdin.close()
+            assert replacement.wait(timeout=5) == 0
+    finally:
+        rollback_release.touch()
+    events = rollback_log.read_text().splitlines()
+    assert events == ["profile-start", "rollback-start", "rollback-end",
+                      "start:disconnect", "end:disconnect"], events
+
     # Closing stdin while commands drain must keep SIGTERM handling active so
     # neither the in-flight connect nor a queued property edit completes.
     eof_log = root / "eof-shutdown.log"
@@ -254,7 +323,6 @@ printf 'end:%s\\n' "$1" >> "$BT_SHUTDOWN_LOG"
     assert eof_events == ["start:connect", "cleanup:connect"], eof_events
 
     # device.cancel must immediately interrupt a mutation waiting on the cross-process lock.
-    lock_file = root / f"omarchy-bluetooth-service-{os.geteuid()}.lock"
     with lock_file.open("a+") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
@@ -273,5 +341,83 @@ printf 'end:%s\\n' "$1" >> "$BT_SHUTDOWN_LOG"
                 assert blocked.wait(timeout=5) == 0
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+    # Bidi control characters must be rejected in device names and audio profile IDs.
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=environment) as process:
+        send(process, 1, "device.property", property="name",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="Headset\u202e")
+        assert receive(process)["error"]["code"] == "invalid_params"
+        send(process, 2, "profile.set", address="00:11:22:33:44:55", profile="a2dp\u2066")
+        assert receive(process)["error"]["code"] == "invalid_params"
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # Signal-killed or output-overflowed mutations must report outcome=unknown, not rejected.
+    prop_script.write_text("#!/bin/sh\nkill -KILL $$\n")
+    prop_script.chmod(0o755)
+    profile_script.write_text("#!/bin/sh\nhead -c 300000 /dev/zero\n")
+    profile_script.chmod(0o755)
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=environment) as process:
+        send(process, 1, "device.property", property="trusted",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="true")
+        sig_reply = receive(process)
+        assert sig_reply["error"]["outcome"] == "unknown", sig_reply
+        send(process, 2, "profile.set", address="00:11:22:33:44:55", profile="headset")
+        big_reply = receive(process)
+        assert big_reply["error"]["code"] == "too_large", big_reply
+        assert big_reply["error"]["outcome"] == "unknown", big_reply
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # Unqualified device.cancel must advance to the next uncancelled job for the same device.
+    action_script.write_text('''#!/bin/bash
+printf 'start:%s\\n' "$1" >> "$BT_MULTI_CANCEL_LOG"
+child=
+trap 'if [[ -n $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; exit 130' TERM INT
+sleep 10 &
+child=$!
+wait "$child"
+''')
+    action_script.chmod(0o755)
+    multi_log = root / "multi-cancel.log"
+    multi_env = dict(environment, BT_MULTI_CANCEL_LOG=str(multi_log))
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=multi_env) as process:
+        send(process, "first", "device.action", action="connect", address="00:11:22:33:44:55")
+        deadline = time.monotonic() + 3
+        while not multi_log.exists() or "start:connect" not in multi_log.read_text():
+            assert time.monotonic() < deadline, "first action did not start"
+            time.sleep(.01)
+        send(process, "second", "device.action", action="pair", address="00:11:22:33:44:55")
+        send(process, "c1", "device.cancel", address="00:11:22:33:44:55")
+        send(process, "c2", "device.cancel", address="00:11:22:33:44:55")
+        replies = {r["id"]: r for r in (receive(process), receive(process), receive(process), receive(process))}
+        assert replies["first"]["error"]["code"] == "cancelled", replies
+        assert replies["second"]["error"]["code"] == "cancelled", replies
+        assert "start:pair" not in multi_log.read_text(), multi_log.read_text()
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+
+    # /tmp fallback must create a 0700 per-user directory instead of a bare file in /tmp.
+    prop_script.write_text("#!/bin/sh\nexit 0\n")
+    prop_script.chmod(0o755)
+    tmp_env = {k: v for k, v in environment.items()
+               if k not in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HOME")}
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=tmp_env) as process:
+        send(process, 1, "device.property", property="trusted",
+             path="/org/bluez/hci0/dev_00_11_22_33_44_55", value="true")
+        assert receive(process)["result"]["outcome"] == "applied"
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+    private_tmp = Path(f"/tmp/omarchy-bluetooth-{os.geteuid()}")
+    assert private_tmp.is_dir() and not private_tmp.is_symlink()
+    assert (private_tmp.stat().st_mode & 0o077) == 0
 
 print("PASS: Rust command service protocol, bounds, and serialization")

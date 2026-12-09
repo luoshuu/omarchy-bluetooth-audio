@@ -15,6 +15,13 @@ CursorSurface {
   required property string sectionName
   required property bool isDiscovered
 
+  readonly property color textColor: controller && controller.bar
+    ? controller.bar.foreground : Commons.Color.popups.text
+  readonly property color urgentColor: controller && controller.bar
+    ? controller.bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: controller && controller.bar
+    ? controller.bar.fontFamily : Style.font.family
+
   readonly property bool isConnected: dev && dev.connected
   readonly property int devState: dev && dev.state !== undefined ? dev.state : -1
   readonly property string devPath: dev ? String(dev.dbusPath || "") : ""
@@ -69,7 +76,7 @@ CursorSurface {
 
   hasCursor: rowSelected && controller.focusedAction === ""
   current: isConnected
-  foreground: controller.bar.foreground
+  foreground: row.textColor
   fill: controller.hoverFill
   currentFill: controller.selectedFill
 
@@ -78,6 +85,8 @@ CursorSurface {
     if (cancellingConnection) return "Cancelling connection…"
     if (action === "forgetting") return "Forgetting…"
     if (action === "disconnecting" || devState === 2) return "Disconnecting…"
+    if (action === "connecting" || (!isConnected && (devState === 3 || dev.pairing === true)))
+      return "Connecting…"
     if (actionFailureMessage !== "") return actionFailureMessage
     if (dev.blocked) return "Blocked"
     if (isConnected) {
@@ -88,16 +97,17 @@ CursorSurface {
       if (details.length > 0) return details.join(" · ")
       return sectionName === "connected" ? "" : "Connected"
     }
-    if (action === "connecting" || devState === 3 || dev.pairing === true)
-      return "Connecting…"
     return ""
   }
 
   readonly property color statusColor: {
-    if (actionFailureMessage !== "" || (dev && dev.blocked)) return controller.bar.urgent
-    if (isConnected || action !== "" || devState === 3 || dev.pairing === true)
-      return controller.bar.foreground
-    return Qt.darker(controller.bar.foreground, 1.5)
+    if (!dev) return Qt.darker(row.textColor, 1.5)
+    if (action === "connecting" || (!isConnected && (devState === 3 || dev.pairing === true)))
+      return row.textColor
+    if (actionFailureMessage !== "" || (dev && dev.blocked)) return row.urgentColor
+    if (isConnected || action !== "")
+      return row.textColor
+    return Qt.darker(row.textColor, 1.5)
   }
 
   implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
@@ -129,7 +139,7 @@ CursorSurface {
     visible: row.actionTooltip !== "" && rowMouse.containsMouse
       && controller.focusedAction === ""
     text: row.actionTooltip
-    fontFamily: controller.bar.fontFamily
+    fontFamily: row.fontFamily
   }
 
   Item {
@@ -152,7 +162,7 @@ CursorSurface {
         ? String(row.dev.name || "") + " " + String(row.dev.deviceName || "") : ""
       connected: row.isConnected
       foreground: row.statusColor
-      fontFamily: controller.bar.fontFamily
+      fontFamily: row.fontFamily
       iconSize: Style.font.heading
       anchors.left: parent.left
       anchors.verticalCenter: parent.verticalCenter
@@ -174,8 +184,8 @@ CursorSurface {
       Text {
         textFormat: Text.PlainText
         text: controller.deviceDisplayName(row.dev) || "Device"
-        color: controller.bar.foreground
-        font.family: controller.bar.fontFamily
+        color: row.textColor
+        font.family: row.fontFamily
         font.pixelSize: Style.font.body
         elide: Text.ElideRight
         width: parent.width
@@ -185,7 +195,7 @@ CursorSurface {
         visible: row.statusText !== ""
         text: row.statusText
         color: row.statusColor
-        font.family: controller.bar.fontFamily
+        font.family: row.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
         width: parent.width
@@ -200,20 +210,16 @@ CursorSurface {
       anchors.verticalCenter: parent.verticalCenter
       visible: row.profileMenuAvailable && !row.recoveryVisible
       rowHeight: Style.spacing.controlHeight
-      popupRowHeight: Style.space(36)
       popupDirection: {
         var position = controller.bar ? controller.bar.position : "left"
         if (position === "top") return "down"
         if (position === "bottom") return "up"
         return position === "right" ? "left" : "right"
       }
-      popupSideAlignment: "center"
-      popupAnchorHeight: row.height
-      popupWidth: Style.space(300)
-      popupGap: Style.space(6)
       chevronOnly: true
       triggerChrome: hasCursor
-      tooltipText: "Preferred audio mode"
+      label: "Preferred audio mode"
+      showLabel: false
       value: row.currentProfileName
       options: row.profileOptions
       hasCursor: row.rowSelected && controller.focusedAction === "profile"
@@ -221,8 +227,8 @@ CursorSurface {
         && !controller.devicePropertyBusy
         && controller.pendingAction(row.dev ? row.dev.address : "", row.devPath) === ""
       opacity: enabled ? 1 : 0.5
-      foreground: controller.bar.foreground
-      fontFamily: controller.bar.fontFamily
+      foreground: row.textColor
+      fontFamily: row.fontFamily
 
       onHovered: function(isHovered) {
         if (!isHovered) {
@@ -240,7 +246,10 @@ CursorSurface {
       }
       onPopupOpenChanged: {
         if (popupOpen) controller.closeAudioProfileMenus(row.rowIndex)
-        controller.audioProfileMenuOpen = popupOpen
+        if (typeof controller.setAudioProfileMenuOpen === "function")
+          controller.setAudioProfileMenuOpen(row, popupOpen)
+        else
+          controller.audioProfileMenuOpen = popupOpen
         if (!popupOpen) controller.restorePanelFocus()
       }
     }
@@ -254,9 +263,9 @@ CursorSurface {
       visible: row.showDetailsButton
       iconText: "󰒓"
       tooltipText: "Device details"
-      foreground: controller.bar.foreground
-      hoverColor: controller.bar.foreground
-      fontFamily: controller.bar.fontFamily
+      foreground: row.textColor
+      hoverColor: row.textColor
+      fontFamily: row.fontFamily
       hasCursor: row.rowSelected && controller.focusedAction === "details"
       onHovered: function(isHovered) {
         if (!isHovered) {
@@ -288,10 +297,10 @@ CursorSurface {
       tooltipText: row.usingForAudio ? "Default audio device"
         : (row.deviceAudioSource ? "Use for audio input and output" : "Use for audio output")
       foreground: row.usingForAudio
-        ? Style.selectedStateColor(controller.bar.foreground, Commons.Color.accent)
-        : controller.bar.foreground
-      hoverColor: controller.bar.foreground
-      fontFamily: controller.bar.fontFamily
+        ? Style.selectedStateColor(row.textColor, Commons.Color.accent)
+        : row.textColor
+      hoverColor: row.textColor
+      fontFamily: row.fontFamily
       hasCursor: row.rowSelected && controller.focusedAction === "audio"
       onHovered: function(isHovered) {
         if (!isHovered) {
@@ -323,10 +332,10 @@ CursorSurface {
         : (row.actionFailureMessage !== ""
           ? (row.pairAgainOnRetry ? "Pair again · " : "Retry · ") + row.actionFailureMessage
           : (row.pairAgainOnRetry ? "Pair again" : "Retry"))
-      foreground: controller.bar.foreground
-      hoverColor: row.recoveryAction === "retry" ? controller.bar.urgent
-        : controller.bar.foreground
-      fontFamily: controller.bar.fontFamily
+      foreground: row.textColor
+      hoverColor: row.recoveryAction === "retry" ? row.urgentColor
+        : row.textColor
+      fontFamily: row.fontFamily
       hasCursor: row.rowSelected && controller.focusedAction === row.recoveryAction
       onHovered: function(isHovered) {
         if (!isHovered) {
@@ -356,6 +365,10 @@ CursorSurface {
   onRecoveryActionChanged: if (rowSelected
     && (controller.focusedAction === "retry" || controller.focusedAction === "cancel")
     && controller.focusedAction !== recoveryAction) controller.focusedAction = ""
-  Component.onDestruction: if (profileDropdown.popupOpen)
-    controller.audioProfileMenuOpen = false
+  Component.onDestruction: if (profileDropdown.popupOpen) {
+    if (typeof controller.setAudioProfileMenuOpen === "function")
+      controller.setAudioProfileMenuOpen(row, false)
+    else
+      controller.audioProfileMenuOpen = false
+  }
 }
